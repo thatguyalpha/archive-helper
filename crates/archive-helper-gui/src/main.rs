@@ -1,220 +1,1618 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod commands;
-mod state;
+mod batch;
+mod drop_target;
+mod render;
+mod settings;
+mod svg_path;
+mod ui_types;
 mod updater;
 
-use serde::Serialize;
-use state::AppState;
-use std::path::PathBuf;
-use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
+use std::cell::RefCell;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Serialize)]
-struct DragPositionPayload {
-    x: f64,
-    y: f64,
+use archive_helper_core::progress::CancellationToken;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
+    SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, HBRUSH, HDC, HFONT, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+    GetMonitorInfoW, MONITORINFO, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop};
+use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_A, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, IsUserAnAdmin, SetWindowSubclass, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, CW_USEDEFAULT, ES_AUTOHSCROLL, GWLP_USERDATA, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, LR_DEFAULTCOLOR,
+    MB_ICONERROR, MB_OK, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
+    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+};
+use windows_core::{w, HSTRING, PCWSTR};
+
+use batch::{
+    get_default_zip_name, make_event_sink, start_unzip_batch, start_zip_batch,
+    validate_archive_name, AppEvent, EventSink,
+};
+use drop_target::NativeDropTarget;
+use render::Renderer;
+use settings::AppSettings;
+use ui_types::{
+    format_bytes, portable_modal_rects, pt_in_rect, single_zip_modal_rects, DragHighlight,
+    HitTarget, QueueItemState, UiState, BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT, BTN_EXIT_RECT,
+    BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT,
+    DROP_UNZIP_RECT, DROP_ZIP_RECT, GLOBAL_PROGRESS_RECT, WINDOW_HEIGHT, WINDOW_WIDTH,
+};
+use updater::{InstallMode, UpdateStatus, UpdaterManager};
+
+const ICON_ICO: &[u8] = include_bytes!("../icons/icon.ico");
+const WM_APP_EVENT: u32 = WM_APP + 1;
+const WM_APP_MODAL_SUBMIT: u32 = WM_APP + 2;
+const WM_APP_MODAL_CANCEL: u32 = WM_APP + 3;
+const TIMER_ANIM: usize = 1;
+const TIMER_BADGE_HIDE: usize = 2;
+const TIMER_POPUP_CLOSE: usize = 3;
+
+struct AppController {
+    hwnd: HWND,
+    edit_hwnd: Option<HWND>,
+    edit_bg_brush: HBRUSH,
+    edit_font: Option<HFONT>,
+    bg_brush: HBRUSH,
+    renderer: Renderer,
+    state: UiState,
+    event_rx: Receiver<AppEvent>,
+    sink: EventSink,
+    updater: Option<UpdaterManager>,
+    cancel_token: Option<Arc<CancellationToken>>,
+    tracking_mouse: bool,
+    anim_timer_active: bool,
+    icon_small: Option<HICON>,
+    icon_big: Option<HICON>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct DragFilesPayload {
-    paths: Vec<String>,
-    x: f64,
-    y: f64,
+impl AppController {
+    fn request_repaint(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn sync_anim_timer(&mut self) {
+        let needs_anim = self.state.is_operation_running
+            || (self.state.target_byte_ratio - self.state.anim_byte_ratio).abs() > 0.002
+            || (self.state.target_file_ratio - self.state.anim_file_ratio).abs() > 0.002
+            || (self.state.badge_visible && self.state.badge_alpha < 0.999)
+            || (!self.state.badge_visible && self.state.badge_alpha > 0.001)
+            || (self.state.popup_open && self.state.popup_alpha < 0.999)
+            || (!self.state.popup_open && self.state.popup_alpha > 0.001)
+            || (self.state.queue_scroll_target_y - self.state.queue_scroll_y).abs() > 0.5
+            || self.state.queue_items.iter().any(|q| {
+                !q.completed
+                    && ((q.anim_byte_ratio - item_byte_target(q)).abs() > 0.002
+                        || (q.anim_file_ratio - item_file_target(q)).abs() > 0.002)
+            });
+
+        unsafe {
+            if needs_anim && !self.anim_timer_active {
+                SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None);
+                self.anim_timer_active = true;
+            } else if !needs_anim && self.anim_timer_active {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+                self.anim_timer_active = false;
+            }
+        }
+    }
+
+    fn tick_animations(&mut self) {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.state.last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        self.state.last_tick = now;
+
+        let lerp_fast = 1.0 - (-dt * 28.0).exp();
+        let lerp_fade = dt / 0.25;
+        let lerp_popup = dt / 0.16;
+        let lerp_scroll = 1.0 - (-dt * 18.0).exp();
+
+        self.state.anim_byte_ratio += (self.state.target_byte_ratio - self.state.anim_byte_ratio) * lerp_fast;
+        self.state.anim_file_ratio += (self.state.target_file_ratio - self.state.anim_file_ratio) * lerp_fast;
+        if (self.state.target_byte_ratio - self.state.anim_byte_ratio).abs() < 0.002 {
+            self.state.anim_byte_ratio = self.state.target_byte_ratio;
+        }
+        if (self.state.target_file_ratio - self.state.anim_file_ratio).abs() < 0.002 {
+            self.state.anim_file_ratio = self.state.target_file_ratio;
+        }
+
+        for q in &mut self.state.queue_items {
+            if !q.completed {
+                let tb = item_byte_target(q);
+                let tf = item_file_target(q);
+                q.anim_byte_ratio += (tb - q.anim_byte_ratio) * lerp_fast;
+                q.anim_file_ratio += (tf - q.anim_file_ratio) * lerp_fast;
+            }
+        }
+
+        if self.state.badge_visible {
+            self.state.badge_alpha = (self.state.badge_alpha + lerp_fade).min(1.0);
+        } else {
+            self.state.badge_alpha = (self.state.badge_alpha - lerp_fade).max(0.0);
+        }
+
+        if self.state.popup_open {
+            self.state.popup_alpha = (self.state.popup_alpha + lerp_popup).min(1.0);
+        } else {
+            self.state.popup_alpha = (self.state.popup_alpha - lerp_popup).max(0.0);
+        }
+
+        self.state.queue_scroll_y +=
+            (self.state.queue_scroll_target_y - self.state.queue_scroll_y) * lerp_scroll;
+        if (self.state.queue_scroll_target_y - self.state.queue_scroll_y).abs() < 0.5 {
+            self.state.queue_scroll_y = self.state.queue_scroll_target_y;
+        }
+
+        self.sync_anim_timer();
+        self.request_repaint();
+    }
+
+    fn dip_from_lparam(&self, lparam: LPARAM) -> (f32, f32) {
+        let px = (lparam.0 & 0xFFFF) as i16 as f32;
+        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        let scale = self.dpi_scale();
+        (px / scale, py / scale)
+    }
+
+    fn dpi_scale(&self) -> f32 {
+        unsafe {
+            let dpi = GetDpiForWindow(self.hwnd);
+            if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
+        }
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> HitTarget {
+        if self.state.single_zip_modal.visible {
+            let (_, _, cancel_rect, submit_rect) =
+                single_zip_modal_rects(self.state.single_zip_modal.show_validation_error);
+            if pt_in_rect(&cancel_rect, x, y) {
+                return HitTarget::ModalCancel;
+            }
+            if pt_in_rect(&submit_rect, x, y) {
+                return HitTarget::ModalSubmit;
+            }
+            return HitTarget::None;
+        }
+
+        if self.state.portable_modal.visible {
+            let (_, cancel_rect, confirm_rect) = portable_modal_rects();
+            if pt_in_rect(&cancel_rect, x, y) {
+                return HitTarget::PortableCancel;
+            }
+            if pt_in_rect(&confirm_rect, x, y) {
+                return HitTarget::PortableConfirm;
+            }
+            return HitTarget::None;
+        }
+
+        if self.state.popup_open || self.state.popup_alpha > 0.05 {
+            let pl = self.state.compute_popup_layout();
+            if pt_in_rect(&pl.popup_rect, x, y) {
+                if pt_in_rect(&pl.follow_rect, x, y) {
+                    return HitTarget::BtnFollow;
+                }
+                if pl.max_scroll > 0.0 && pt_in_rect(&pl.scroll_track_rect, x, y) {
+                    return HitTarget::QueueScrollbar;
+                }
+                return HitTarget::PopupQueue;
+            }
+        }
+
+        if pt_in_rect(&BTN_FOLDER_ZIP_RECT, x, y) {
+            return HitTarget::BtnFolderZip;
+        }
+        if pt_in_rect(&DROP_ZIP_RECT, x, y) {
+            return HitTarget::DropZip;
+        }
+        if pt_in_rect(&BTN_FOLDER_UNZIP_RECT, x, y) {
+            return HitTarget::BtnFolderUnzip;
+        }
+        if pt_in_rect(&DROP_UNZIP_RECT, x, y) {
+            return HitTarget::DropUnzip;
+        }
+
+        for chk in &self.state.checkboxes {
+            if pt_in_rect(&chk.rect, x, y) {
+                return chk.hit;
+            }
+        }
+
+        if pt_in_rect(&GLOBAL_PROGRESS_RECT, x, y) {
+            return HitTarget::GlobalProgress;
+        }
+        if self.state.update_button_visible() && pt_in_rect(&BTN_UPDATE_RECT, x, y) {
+            return HitTarget::BtnUpdate;
+        }
+        if pt_in_rect(&BTN_UNIT_MODE_RECT, x, y) {
+            return HitTarget::BtnUnitMode;
+        }
+        if pt_in_rect(&BTN_ADMIN_RECT, x, y) {
+            return HitTarget::BtnAdmin;
+        }
+        if pt_in_rect(&BTN_ALWAYS_ON_TOP_RECT, x, y) {
+            return HitTarget::BtnAlwaysOnTop;
+        }
+        if pt_in_rect(&BTN_EXIT_RECT, x, y) {
+            return HitTarget::BtnExit;
+        }
+
+        HitTarget::None
+    }
+
+    fn is_pointer_target(&self, target: HitTarget) -> bool {
+        match target {
+            HitTarget::None | HitTarget::PopupQueue => false,
+            HitTarget::BtnAdmin => !self.state.is_admin,
+            HitTarget::BtnUpdate => self
+                .state
+                .update_state
+                .as_ref()
+                .is_some_and(|u| u.status != UpdateStatus::Downloading),
+            _ => true,
+        }
+    }
+
+    fn show_queue_popup(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_POPUP_CLOSE);
+        }
+        self.state.popup_close_at = None;
+        if !self.state.popup_open {
+            self.state.popup_open = true;
+            self.sync_anim_timer();
+            self.request_repaint();
+        }
+    }
+
+    fn schedule_close_queue_popup(&mut self, immediate: bool) {
+        if self.state.popup_pinned && !immediate {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_POPUP_CLOSE);
+        }
+        if immediate {
+            self.state.popup_close_at = None;
+            if self.state.popup_open {
+                self.state.popup_open = false;
+                self.sync_anim_timer();
+                self.request_repaint();
+            }
+        } else {
+            self.state.popup_close_at = Some(Instant::now() + Duration::from_millis(600));
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_POPUP_CLOSE, 600, None);
+            }
+        }
+    }
+
+    fn update_hover(&mut self, x: f32, y: f32) {
+        let prev = self.state.hover_target;
+        let next = self.hit_test(x, y);
+
+        if next == HitTarget::GlobalProgress
+            || next == HitTarget::PopupQueue
+            || next == HitTarget::BtnFollow
+            || next == HitTarget::QueueScrollbar
+        {
+            self.show_queue_popup();
+        } else if matches!(
+            prev,
+            HitTarget::GlobalProgress
+                | HitTarget::PopupQueue
+                | HitTarget::BtnFollow
+                | HitTarget::QueueScrollbar
+        ) {
+            self.schedule_close_queue_popup(false);
+        }
+
+        if prev != next {
+            self.state.hover_target = next;
+            self.request_repaint();
+        }
+    }
+
+    fn trigger_zip(&mut self, paths: Vec<String>) {
+        if self.state.is_operation_running || paths.is_empty() {
+            return;
+        }
+        if self.state.settings.single_folder_zip {
+            let default_name = get_default_zip_name(&paths);
+            self.state.single_zip_modal.pending_paths = paths;
+            self.state.single_zip_modal.show_validation_error = false;
+            self.state.single_zip_modal.visible = true;
+            self.open_edit_control(&default_name);
+            self.request_repaint();
+        } else {
+            self.execute_zip(paths, None);
+        }
+    }
+
+    fn execute_zip(&mut self, paths: Vec<String>, single_name: Option<String>) {
+        self.state.is_operation_running = true;
+        self.state.current_is_zip = true;
+        self.state.queue_items = if let Some(ref name) = single_name {
+            vec![QueueItemState {
+                id: "single".to_string(),
+                name: format!("{name}.zip"),
+                total_bytes: 0,
+                total_files: 0,
+                bytes_processed: 0,
+                files_processed: 0,
+                completed: false,
+                success: None,
+                is_zip: true,
+                anim_byte_ratio: 0.0,
+                anim_file_ratio: 0.0,
+            }]
+        } else {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let name = std::path::Path::new(p)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    QueueItemState {
+                        id: format!("item_{idx}"),
+                        name,
+                        total_bytes: 0,
+                        total_files: 0,
+                        bytes_processed: 0,
+                        files_processed: 0,
+                        completed: false,
+                        success: None,
+                        is_zip: true,
+                        anim_byte_ratio: 0.0,
+                        anim_file_ratio: 0.0,
+                    }
+                })
+                .collect()
+        };
+        self.rebuild_queue_index();
+        self.reset_progress(true);
+
+        let token = Arc::new(CancellationToken::new());
+        self.cancel_token = Some(token.clone());
+        start_zip_batch(
+            self.sink.clone(),
+            token,
+            paths,
+            self.state.custom_zip_dest.clone(),
+            self.state.settings.delete_zip,
+            self.state.settings.fast_zip,
+            self.state.settings.predict_ext,
+            self.state.settings.keep_mtime_zip,
+            single_name,
+        );
+        self.sync_anim_timer();
+        self.request_repaint();
+    }
+
+    fn trigger_unzip(&mut self, paths: Vec<String>) {
+        if self.state.is_operation_running || paths.is_empty() {
+            return;
+        }
+        self.state.is_operation_running = true;
+        self.state.current_is_zip = false;
+        self.state.queue_items = paths
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let name = std::path::Path::new(p)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                QueueItemState {
+                    id: format!("item_{idx}"),
+                    name,
+                    total_bytes: 0,
+                    total_files: 0,
+                    bytes_processed: 0,
+                    files_processed: 0,
+                    completed: false,
+                    success: None,
+                    is_zip: false,
+                    anim_byte_ratio: 0.0,
+                    anim_file_ratio: 0.0,
+                }
+            })
+            .collect();
+        self.rebuild_queue_index();
+        self.reset_progress(false);
+
+        let token = Arc::new(CancellationToken::new());
+        self.cancel_token = Some(token.clone());
+        start_unzip_batch(
+            self.sink.clone(),
+            token,
+            paths,
+            self.state.custom_unzip_dest.clone(),
+            self.state.settings.delete_unzip,
+            self.state.settings.fast_unzip,
+            self.state.settings.keep_top_dir,
+            self.state.settings.keep_mtime_unzip,
+        );
+        self.sync_anim_timer();
+        self.request_repaint();
+    }
+
+    fn rebuild_queue_index(&mut self) {
+        self.state.queue_index_by_id.clear();
+        for (i, item) in self.state.queue_items.iter().enumerate() {
+            self.state.queue_index_by_id.insert(item.id.clone(), i);
+        }
+    }
+
+    fn reset_progress(&mut self, is_zip: bool) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_BADGE_HIDE);
+        }
+        self.state.current_is_zip = is_zip;
+        self.state.processed_bytes_all = 0;
+        self.state.processed_files_all = 0;
+        self.state.completed_items_count = 0;
+        self.state.last_progress_total_bytes = 0;
+        self.state.last_progress_total_files = 0;
+        self.state.anim_byte_ratio = 0.0;
+        self.state.anim_file_ratio = 0.0;
+        self.state.target_byte_ratio = 0.0;
+        self.state.target_file_ratio = 0.0;
+        self.state.badge_visible = false;
+        self.state.badge_alpha = 0.0;
+        self.state.badge_hide_at = None;
+        self.state.show_summary = true;
+        self.state.counter_text = format!("0/{}", self.state.queue_items.len().max(1));
+        self.state.summary_bytes_text.clear();
+        self.state.summary_files_text.clear();
+        self.state.queue_scroll_y = 0.0;
+        self.state.queue_scroll_target_y = 0.0;
+    }
+
+    fn update_global_progress_targets(&mut self) {
+        let is_binary = self.state.settings.use_binary_units;
+        let eff_bytes = if self.state.grand_total_bytes > 0 {
+            self.state.grand_total_bytes
+        } else if self.state.last_progress_total_bytes > 0 {
+            self.state.last_progress_total_bytes
+        } else {
+            1
+        };
+        let eff_files = if self.state.grand_total_files > 0 {
+            self.state.grand_total_files
+        } else if self.state.last_progress_total_files > 0 {
+            self.state.last_progress_total_files as usize
+        } else {
+            1
+        };
+
+        self.state.target_byte_ratio =
+            (self.state.processed_bytes_all as f32 / eff_bytes as f32).clamp(0.0, 1.0);
+        self.state.target_file_ratio =
+            (self.state.processed_files_all as f32 / eff_files as f32).clamp(0.0, 1.0);
+
+        self.state.counter_text = format!(
+            "{}/{}",
+            self.state.completed_items_count,
+            self.state.queue_items.len()
+        );
+        self.state.summary_bytes_text = if self.state.grand_total_bytes > 0 {
+            format!(
+                "{} / {}",
+                format_bytes(self.state.processed_bytes_all, is_binary),
+                format_bytes(self.state.grand_total_bytes, is_binary)
+            )
+        } else {
+            String::new()
+        };
+        self.state.summary_files_text = if self.state.grand_total_files > 0 {
+            format!("({}/{})", self.state.processed_files_all, self.state.grand_total_files)
+        } else {
+            String::new()
+        };
+        self.state.show_summary = true;
+        self.trigger_auto_scroll(false);
+    }
+
+    fn trigger_auto_scroll(&mut self, force_teleport: bool) {
+        if !self.state.follow_enabled || self.state.queue_items.is_empty() {
+            return;
+        }
+        let mut active = Vec::new();
+        for (i, item) in self.state.queue_items.iter().enumerate() {
+            if !item.completed && (item.bytes_processed > 0 || active.is_empty()) {
+                active.push(i);
+            }
+        }
+        if active.is_empty() {
+            return;
+        }
+        let middle_idx = active[active.len() / 2];
+        let row = (middle_idx / 2) as f32;
+        let item_top = row * 30.0;
+        let pl = self.state.compute_popup_layout();
+        let viewport_h = pl.list_rect.bottom - pl.list_rect.top;
+        let target = (item_top - viewport_h * 0.5 + 12.0).clamp(0.0, pl.max_scroll);
+
+        if (self.state.queue_scroll_y - target).abs() < 4.0 && !force_teleport {
+            return;
+        }
+        let now = Instant::now();
+        let too_fast = self
+            .state
+            .last_auto_scroll_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(140))
+            || (self.state.queue_scroll_y - target).abs() > 120.0;
+        self.state.last_auto_scroll_at = Some(now);
+        self.state.queue_scroll_target_y = target;
+        if force_teleport || too_fast {
+            self.state.queue_scroll_y = target;
+        }
+    }
+
+    fn drain_events(&mut self) {
+        let mut dirty = false;
+        while let Ok(ev) = self.event_rx.try_recv() {
+            dirty = true;
+            match ev {
+                AppEvent::OpInit(p) => {
+                    self.state.is_operation_running = true;
+                    self.state.grand_total_bytes = p.grand_total_bytes;
+                    self.state.grand_total_files = p.grand_total_files;
+                    self.state.queue_items = p
+                        .items
+                        .into_iter()
+                        .map(|it| QueueItemState {
+                            id: it.id,
+                            name: it.name,
+                            total_bytes: it.total_bytes,
+                            total_files: it.total_files,
+                            bytes_processed: 0,
+                            files_processed: 0,
+                            completed: false,
+                            success: None,
+                            is_zip: p.is_zip,
+                            anim_byte_ratio: 0.0,
+                            anim_file_ratio: 0.0,
+                        })
+                        .collect();
+                    self.rebuild_queue_index();
+                    self.reset_progress(p.is_zip);
+                    self.trigger_auto_scroll(true);
+                    let is_binary = self.state.settings.use_binary_units;
+                    self.state.counter_text = format!("0/{}", p.total_items);
+                    self.state.summary_bytes_text = if p.grand_total_bytes > 0 {
+                        format!("0 B / {}", format_bytes(p.grand_total_bytes, is_binary))
+                    } else {
+                        String::new()
+                    };
+                    self.state.summary_files_text = if p.grand_total_files > 0 {
+                        format!("(0/{})", p.grand_total_files)
+                    } else {
+                        String::new()
+                    };
+                    self.state.show_summary = true;
+                }
+                AppEvent::ItemCompleted(p) => {
+                    if let Some(&idx) = self.state.queue_index_by_id.get(&p.id) {
+                        let item = &mut self.state.queue_items[idx];
+                        if !item.completed {
+                            item.completed = true;
+                            self.state.completed_items_count += 1;
+                        }
+                        item.success = Some(p.success);
+                        if p.success {
+                            if item.total_bytes == 0 {
+                                item.total_bytes = p.bytes;
+                            }
+                            if item.total_files == 0 {
+                                item.total_files = p.files;
+                            }
+                            self.state.processed_bytes_all +=
+                                item.total_bytes.saturating_sub(item.bytes_processed);
+                            self.state.processed_files_all +=
+                                item.total_files.saturating_sub(item.files_processed);
+                            item.bytes_processed = item.total_bytes;
+                            item.files_processed = item.total_files;
+                            item.anim_byte_ratio = 1.0;
+                            item.anim_file_ratio = 1.0;
+                        }
+                        self.update_global_progress_targets();
+                    }
+                }
+                AppEvent::OpProgress(p) => {
+                    let idx_opt = self
+                        .state
+                        .queue_index_by_id
+                        .get(&p.id)
+                        .copied()
+                        .or_else(|| {
+                            p.current_item_name.as_deref().and_then(|name| {
+                                self.state.queue_items.iter().position(|q| q.name == name)
+                            })
+                        })
+                        .or_else(|| {
+                            (p.item_index < self.state.queue_items.len()).then_some(p.item_index)
+                        })
+                        .or_else(|| (self.state.queue_items.len() == 1).then_some(0));
+
+                    if p.total_bytes > 0 {
+                        self.state.last_progress_total_bytes = p.total_bytes as u64;
+                    }
+                    if p.total_files > 0 {
+                        self.state.last_progress_total_files = p.total_files as u64;
+                    }
+
+                    if let Some(idx) = idx_opt {
+                        let item = &mut self.state.queue_items[idx];
+                        if item.completed {
+                            continue;
+                        }
+                        if item.total_bytes == 0 && p.total_bytes > 0 {
+                            item.total_bytes = p.total_bytes;
+                        }
+                        if item.total_files == 0 && p.total_files > 0 {
+                            item.total_files = p.total_files;
+                        }
+                        if p.bytes_processed >= item.bytes_processed {
+                            self.state.processed_bytes_all +=
+                                p.bytes_processed - item.bytes_processed;
+                        } else {
+                            self.state.processed_bytes_all = self
+                                .state
+                                .processed_bytes_all
+                                .saturating_sub(item.bytes_processed - p.bytes_processed);
+                        }
+                        if p.files_processed >= item.files_processed {
+                            self.state.processed_files_all +=
+                                p.files_processed - item.files_processed;
+                        } else {
+                            self.state.processed_files_all = self
+                                .state
+                                .processed_files_all
+                                .saturating_sub(item.files_processed - p.files_processed);
+                        }
+                        item.bytes_processed = p.bytes_processed;
+                        item.files_processed = p.files_processed;
+                    }
+                    self.update_global_progress_targets();
+                }
+                AppEvent::OpCompleted(res) => {
+                    self.state.is_operation_running = false;
+                    let is_binary = self.state.settings.use_binary_units;
+                    if res.success {
+                        self.state.target_byte_ratio = 1.0;
+                        self.state.target_file_ratio = 1.0;
+                        self.state.anim_byte_ratio = 1.0;
+                        self.state.anim_file_ratio = 1.0;
+                        self.state.badge_visible = true;
+                        self.state.badge_hide_at = Some(Instant::now() + Duration::from_millis(3500));
+                        unsafe {
+                            SetTimer(Some(self.hwnd), TIMER_BADGE_HIDE, 3500, None);
+                        }
+                        self.state.counter_text =
+                            format!("{}/{}", res.items_completed, res.total_items);
+                        self.state.summary_bytes_text = format_bytes(res.total_bytes, is_binary);
+                        self.state.summary_files_text = format!("({})", res.total_files);
+                        self.state.show_summary = true;
+
+                        for q in &mut self.state.queue_items {
+                            if !q.completed {
+                                q.completed = true;
+                                self.state.completed_items_count += 1;
+                                if q.success.is_none() {
+                                    q.success = Some(true);
+                                }
+                                if q.total_bytes > 0 {
+                                    self.state.processed_bytes_all +=
+                                        q.total_bytes.saturating_sub(q.bytes_processed);
+                                    q.bytes_processed = q.total_bytes;
+                                }
+                                if q.total_files > 0 {
+                                    self.state.processed_files_all +=
+                                        q.total_files.saturating_sub(q.files_processed);
+                                    q.files_processed = q.total_files;
+                                }
+                            }
+                        }
+                    } else {
+                        for q in &mut self.state.queue_items {
+                            if !q.completed {
+                                q.completed = true;
+                                q.success = Some(false);
+                                self.state.completed_items_count += 1;
+                            }
+                        }
+                        self.state.counter_text = "Error".to_string();
+                        if let Some(err) = res.error_message {
+                            eprintln!("Operation failed: {err}");
+                        }
+                    }
+                }
+                AppEvent::UpdateState(upd) => {
+                    self.state.update_state = Some(upd);
+                }
+                AppEvent::FolderPicked { is_zip, path } => {
+                    if let Some(p) = path {
+                        if is_zip {
+                            self.state.custom_zip_dest = Some(p);
+                        } else {
+                            self.state.custom_unzip_dest = Some(p);
+                        }
+                    }
+                }
+                AppEvent::DragEnter { paths: _, x, y } | AppEvent::DragOver { x, y } => {
+                    let next = if pt_in_rect(&BTN_FOLDER_ZIP_RECT, x, y) {
+                        DragHighlight::BtnFolderZip
+                    } else if pt_in_rect(&DROP_ZIP_RECT, x, y) {
+                        DragHighlight::DropZip
+                    } else if pt_in_rect(&BTN_FOLDER_UNZIP_RECT, x, y) {
+                        DragHighlight::BtnFolderUnzip
+                    } else if pt_in_rect(&DROP_UNZIP_RECT, x, y) {
+                        DragHighlight::DropUnzip
+                    } else {
+                        DragHighlight::None
+                    };
+                    if self.state.drag_highlight != next {
+                        self.state.drag_highlight = next;
+                    }
+                }
+                AppEvent::DragLeave => {
+                    self.state.drag_highlight = DragHighlight::None;
+                }
+                AppEvent::DragDrop { paths, x, y } => {
+                    self.state.drag_highlight = DragHighlight::None;
+                    if !paths.is_empty() {
+                        if pt_in_rect(&BTN_FOLDER_ZIP_RECT, x, y) {
+                            self.state.custom_zip_dest = Some(paths[0].clone());
+                        } else if pt_in_rect(&BTN_FOLDER_UNZIP_RECT, x, y) {
+                            self.state.custom_unzip_dest = Some(paths[0].clone());
+                        } else if pt_in_rect(&DROP_ZIP_RECT, x, y) {
+                            self.trigger_zip(paths);
+                        } else if pt_in_rect(&DROP_UNZIP_RECT, x, y) {
+                            self.trigger_unzip(paths);
+                        }
+                    }
+                }
+            }
+        }
+        if dirty {
+            self.sync_anim_timer();
+            self.request_repaint();
+        }
+    }
+
+    fn ensure_edit_control(&mut self) -> HWND {
+        if let Some(h) = self.edit_hwnd {
+            return h;
+        }
+        unsafe {
+            let hinstance = GetModuleHandleW(None).unwrap();
+            let font_family = self.renderer.ui_font_family_name();
+            let dpi_scale = self.dpi_scale();
+            let edit_font = CreateFontW(
+                -(13.0 * dpi_scale).round() as i32,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                &font_family,
+            );
+            let edit_hwnd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                PCWSTR::null(),
+                WS_CHILD | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                0,
+                0,
+                100,
+                20,
+                Some(self.hwnd),
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("Failed to create modal input");
+            SendMessageW(edit_hwnd, WM_SETFONT, Some(WPARAM(edit_font.0 as usize)), Some(LPARAM(1)));
+            let _ = SetWindowSubclass(edit_hwnd, Some(edit_subclass_proc), 1, self.hwnd.0 as usize);
+            self.edit_font = Some(edit_font);
+            self.edit_hwnd = Some(edit_hwnd);
+            edit_hwnd
+        }
+    }
+
+    fn open_edit_control(&mut self, initial_text: &str) {
+        let edit_hwnd = self.ensure_edit_control();
+        let (_, input_rect, _, _) =
+            single_zip_modal_rects(self.state.single_zip_modal.show_validation_error);
+        let scale = self.dpi_scale();
+        let x = ((input_rect.left + 10.0) * scale).round() as i32;
+        let y = ((input_rect.top + 7.0) * scale).round() as i32;
+        let w = ((input_rect.right - input_rect.left - 20.0) * scale).round() as i32;
+        let h = ((input_rect.bottom - input_rect.top - 14.0) * scale).round() as i32;
+
+        let wide = HSTRING::from(initial_text);
+        unsafe {
+            let _ = SetWindowTextW(edit_hwnd, &wide);
+            let _ = SetWindowPos(
+                edit_hwnd,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER,
+            );
+            let _ = ShowWindow(edit_hwnd, SW_SHOW);
+            let _ = SetFocus(Some(edit_hwnd));
+            SendMessageW(edit_hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+
+    fn close_edit_control(&mut self) {
+        if let Some(edit_hwnd) = self.edit_hwnd {
+            unsafe {
+                let _ = ShowWindow(edit_hwnd, SW_HIDE);
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        }
+    }
+
+    fn read_edit_text(&self) -> String {
+        let Some(edit_hwnd) = self.edit_hwnd else {
+            return String::new();
+        };
+        unsafe {
+            let len = GetWindowTextLengthW(edit_hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(edit_hwnd, &mut buf);
+            String::from_utf16_lossy(&buf[..copied as usize])
+        }
+    }
+
+    fn handle_modal_submit(&mut self) {
+        let name = self.read_edit_text().trim().to_string();
+        if !validate_archive_name(&name) {
+            self.state.single_zip_modal.show_validation_error = true;
+            let text_now = self.read_edit_text();
+            self.open_edit_control(&text_now);
+            self.request_repaint();
+            return;
+        }
+        self.state.single_zip_modal.visible = false;
+        self.state.single_zip_modal.show_validation_error = false;
+        self.close_edit_control();
+        let paths = std::mem::take(&mut self.state.single_zip_modal.pending_paths);
+        self.execute_zip(paths, Some(name));
+    }
+
+    fn handle_modal_cancel(&mut self) {
+        self.state.single_zip_modal.visible = false;
+        self.state.single_zip_modal.show_validation_error = false;
+        self.state.single_zip_modal.pending_paths.clear();
+        self.close_edit_control();
+        self.request_repaint();
+    }
+
+    fn handle_click(&mut self, target: HitTarget, x: f32, y: f32) {
+        if self.state.popup_pinned
+            && !matches!(
+                target,
+                HitTarget::PopupQueue
+                    | HitTarget::BtnFollow
+                    | HitTarget::QueueScrollbar
+                    | HitTarget::GlobalProgress
+            )
+        {
+            self.state.popup_pinned = false;
+            self.schedule_close_queue_popup(true);
+        }
+
+        match target {
+            HitTarget::BtnFolderZip => {
+                let sink = self.sink.clone();
+                std::thread::spawn(move || {
+                    let path = rfd::FileDialog::new()
+                        .set_title("Choose Destination Folder")
+                        .pick_folder()
+                        .map(|p| p.to_string_lossy().to_string());
+                    sink(AppEvent::FolderPicked { is_zip: true, path });
+                });
+            }
+            HitTarget::BtnFolderUnzip => {
+                let sink = self.sink.clone();
+                std::thread::spawn(move || {
+                    let path = rfd::FileDialog::new()
+                        .set_title("Choose Destination Folder")
+                        .pick_folder()
+                        .map(|p| p.to_string_lossy().to_string());
+                    sink(AppEvent::FolderPicked {
+                        is_zip: false,
+                        path,
+                    });
+                });
+            }
+            HitTarget::ChkDeleteZip
+            | HitTarget::ChkFastZip
+            | HitTarget::ChkPredictExt
+            | HitTarget::ChkKeepMtimeZip
+            | HitTarget::ChkSingleFolderZip
+            | HitTarget::ChkDeleteUnzip
+            | HitTarget::ChkFastUnzip
+            | HitTarget::ChkKeepTopDir
+            | HitTarget::ChkKeepMtimeUnzip => {
+                if let Some(chk) = self.state.checkboxes.iter().find(|c| c.hit == target) {
+                    let id = chk.id;
+                    self.state.toggle_checkbox(id);
+                }
+            }
+            HitTarget::GlobalProgress => {
+                self.state.popup_pinned = !self.state.popup_pinned;
+                if self.state.popup_pinned {
+                    self.show_queue_popup();
+                } else {
+                    self.schedule_close_queue_popup(true);
+                }
+            }
+            HitTarget::BtnFollow => {
+                self.state.follow_enabled = !self.state.follow_enabled;
+                if self.state.follow_enabled {
+                    self.trigger_auto_scroll(true);
+                }
+            }
+            HitTarget::QueueScrollbar => {
+                let pl = self.state.compute_popup_layout();
+                if pl.max_scroll > 0.0 {
+                    let thumb_h = pl.scroll_thumb_rect.bottom - pl.scroll_thumb_rect.top;
+                    let track_h = (pl.list_rect.bottom - pl.list_rect.top - thumb_h).max(1.0);
+                    let target_top = (y - thumb_h * 0.5 - pl.list_rect.top).clamp(0.0, track_h);
+                    let scroll = (target_top / track_h) * pl.max_scroll;
+                    self.state.queue_scroll_y = scroll;
+                    self.state.queue_scroll_target_y = scroll;
+                    let _ = x;
+                }
+            }
+            HitTarget::BtnUnitMode => {
+                self.state.settings.use_binary_units = !self.state.settings.use_binary_units;
+                self.state.settings.save();
+                if self.state.show_summary && !self.state.summary_bytes_text.is_empty() {
+                    if self.state.is_operation_running {
+                        self.update_global_progress_targets();
+                    } else if let Some(last) = self.state.queue_items.iter().map(|q| q.total_bytes).reduce(|a, b| a + b) {
+                        self.state.summary_bytes_text =
+                            format_bytes(last, self.state.settings.use_binary_units);
+                    }
+                }
+            }
+            HitTarget::BtnAdmin => {
+                if !self.state.is_admin {
+                    restart_as_admin();
+                }
+            }
+            HitTarget::BtnAlwaysOnTop => {
+                let next = !self.state.settings.always_on_top;
+                self.state.settings.always_on_top = next;
+                self.state.settings.save();
+                unsafe {
+                    let z = if next { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                    let _ = SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                }
+            }
+            HitTarget::BtnExit => {
+                if let Some(token) = &self.cancel_token {
+                    token.cancel();
+                }
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+            HitTarget::BtnUpdate => {
+                if let Some(upd) = self.state.update_state.clone() {
+                    match upd.status {
+                        UpdateStatus::Available => {
+                            if let Some(u) = &self.updater {
+                                u.trigger_download();
+                            }
+                        }
+                        UpdateStatus::Downloaded if !self.state.is_operation_running => {
+                            if upd.mode == InstallMode::Portable {
+                                let ver = upd
+                                    .available_version
+                                    .map(|v| format!(" v{v}"))
+                                    .unwrap_or_default();
+                                self.state.portable_modal.title = format!("Update portable{ver}?");
+                                self.state.portable_modal.visible = true;
+                            } else if let Some(u) = &self.updater {
+                                let hwnd_raw = self.hwnd.0 as isize;
+                                u.trigger_install(move || unsafe {
+                                    let hwnd = HWND(hwnd_raw as *mut _);
+                                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            HitTarget::ModalCancel => self.handle_modal_cancel(),
+            HitTarget::ModalSubmit => self.handle_modal_submit(),
+            HitTarget::PortableCancel => {
+                self.state.portable_modal.visible = false;
+            }
+            HitTarget::PortableConfirm => {
+                self.state.portable_modal.visible = false;
+                if let Some(u) = &self.updater {
+                    let hwnd_raw = self.hwnd.0 as isize;
+                    u.trigger_install(move || unsafe {
+                        let hwnd = HWND(hwnd_raw as *mut _);
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.sync_anim_timer();
+        self.request_repaint();
+    }
+}
+
+fn item_byte_target(q: &QueueItemState) -> f32 {
+    if q.total_bytes > 0 {
+        (q.bytes_processed as f32 / q.total_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn item_file_target(q: &QueueItemState) -> f32 {
+    if q.total_files > 0 {
+        (q.files_processed as f32 / q.total_files as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn restart_as_admin() {
+    use std::os::windows::ffi::OsStrExt;
+    if let Ok(current_exe) = std::env::current_exe() {
+        let exe_wide: Vec<u16> = current_exe
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let op_wide: Vec<u16> = std::ffi::OsStr::new("runas")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            let res = ShellExecuteW(
+                None,
+                PCWSTR(op_wide.as_ptr()),
+                PCWSTR(exe_wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+            if res.0 as usize > 32 {
+                std::process::exit(0);
+            }
+        }
+    }
+}
+
+fn load_ico_pair(bytes: &[u8]) -> (Option<HICON>, Option<HICON>) {
+    if bytes.len() < 6 {
+        return (None, None);
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let mut best_16: Option<(usize, usize, u16)> = None;
+    let mut best_32: Option<(usize, usize, u16)> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        if off + 16 > bytes.len() {
+            break;
+        }
+        let w = if bytes[off] == 0 { 256 } else { bytes[off] as i32 };
+        let bpp = u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]);
+        let size = u32::from_le_bytes([bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]]) as usize;
+        let data_off = u32::from_le_bytes([bytes[off + 12], bytes[off + 13], bytes[off + 14], bytes[off + 15]]) as usize;
+        if data_off + size > bytes.len() {
+            continue;
+        }
+        if w == 16 && best_16.is_none_or(|(_, _, b)| bpp >= b) {
+            best_16 = Some((data_off, size, bpp));
+        }
+        if w == 32 && best_32.is_none_or(|(_, _, b)| bpp >= b) {
+            best_32 = Some((data_off, size, bpp));
+        }
+    }
+    let create = |entry: Option<(usize, usize, u16)>, sz: i32| -> Option<HICON> {
+        let (off, len, _) = entry?;
+        unsafe {
+            CreateIconFromResourceEx(&bytes[off..off + len], true, 0x0003_0000, sz, sz, LR_DEFAULTCOLOR).ok()
+        }
+    };
+    (create(best_16, 16), create(best_32, 32))
+}
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    umsg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let parent = HWND(ref_data as *mut _);
+    match umsg {
+        WM_KEYDOWN => {
+            if wparam.0 == VK_RETURN.0 as usize {
+                let _ = PostMessageW(Some(parent), WM_APP_MODAL_SUBMIT, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if wparam.0 == VK_ESCAPE.0 as usize {
+                let _ = PostMessageW(Some(parent), WM_APP_MODAL_CANCEL, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if wparam.0 == VK_A.0 as usize && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            if wparam.0 == '\r' as usize || wparam.0 == '\n' as usize || wparam.0 == 0x1B || wparam.0 == 1 {
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, umsg, wparam, lparam)
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<AppController>;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let cell = &*ptr;
+
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            {
+                let mut ctrl = cell.borrow_mut();
+                let state = &ctrl.state as *const UiState;
+                ctrl.renderer.paint(&*state);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_SIZE => {
+            cell.borrow_mut().renderer.resize();
+            return LRESULT(0);
+        }
+        WM_CTLCOLOREDIT => {
+            let ctrl = cell.borrow();
+            let hdc = HDC(wparam.0 as *mut _);
+            SetTextColor(hdc, COLORREF(0x00FFFFFF));
+            SetBkColor(hdc, COLORREF(0x00242424));
+            return LRESULT(ctrl.edit_bg_brush.0 as isize);
+        }
+        WM_SETCURSOR => {
+            let hit_code = (lparam.0 & 0xFFFF) as u16;
+            if hit_code == 1 {
+                let ctrl = cell.borrow();
+                let cursor_id = if ctrl.is_pointer_target(ctrl.state.hover_target) {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                    SetCursor(Some(cur));
+                }
+                return LRESULT(1);
+            }
+        }
+        WM_MOUSEMOVE => {
+            let mut ctrl = cell.borrow_mut();
+            if !ctrl.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                ctrl.tracking_mouse = true;
+            }
+            let (x, y) = ctrl.dip_from_lparam(lparam);
+            if ctrl.state.scroll_dragging {
+                let pl = ctrl.state.compute_popup_layout();
+                if pl.max_scroll > 0.0 {
+                    let thumb_h = pl.scroll_thumb_rect.bottom - pl.scroll_thumb_rect.top;
+                    let track_h = (pl.list_rect.bottom - pl.list_rect.top - thumb_h).max(1.0);
+                    let top = (y - ctrl.state.scroll_drag_offset_y - pl.list_rect.top).clamp(0.0, track_h);
+                    let scroll = (top / track_h) * pl.max_scroll;
+                    ctrl.state.queue_scroll_y = scroll;
+                    ctrl.state.queue_scroll_target_y = scroll;
+                    ctrl.request_repaint();
+                }
+            } else {
+                ctrl.update_hover(x, y);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            let mut ctrl = cell.borrow_mut();
+            ctrl.tracking_mouse = false;
+            if ctrl.state.hover_target != HitTarget::None {
+                if matches!(
+                    ctrl.state.hover_target,
+                    HitTarget::GlobalProgress
+                        | HitTarget::PopupQueue
+                        | HitTarget::BtnFollow
+                        | HitTarget::QueueScrollbar
+                ) {
+                    ctrl.schedule_close_queue_popup(false);
+                }
+                ctrl.state.hover_target = HitTarget::None;
+                ctrl.request_repaint();
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let mut ctrl = cell.borrow_mut();
+            let (x, y) = ctrl.dip_from_lparam(lparam);
+            let target = ctrl.hit_test(x, y);
+            ctrl.state.active_target = target;
+            if target == HitTarget::QueueScrollbar {
+                let pl = ctrl.state.compute_popup_layout();
+                if pt_in_rect(&pl.scroll_thumb_rect, x, y) {
+                    ctrl.state.scroll_drag_offset_y = y - pl.scroll_thumb_rect.top;
+                } else {
+                    let thumb_h = pl.scroll_thumb_rect.bottom - pl.scroll_thumb_rect.top;
+                    ctrl.state.scroll_drag_offset_y = thumb_h * 0.5;
+                    ctrl.handle_click(HitTarget::QueueScrollbar, x, y);
+                }
+                ctrl.state.scroll_dragging = true;
+            }
+            SetCapture(hwnd);
+            ctrl.request_repaint();
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            let mut ctrl = cell.borrow_mut();
+            let was_dragging = ctrl.state.scroll_dragging;
+            ctrl.state.scroll_dragging = false;
+            let active = ctrl.state.active_target;
+            ctrl.state.active_target = HitTarget::None;
+            if !was_dragging && active != HitTarget::None {
+                let (x, y) = ctrl.dip_from_lparam(lparam);
+                if ctrl.hit_test(x, y) == active {
+                    ctrl.handle_click(active, x, y);
+                }
+            }
+            ctrl.request_repaint();
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let mut ctrl = cell.borrow_mut();
+            if ctrl.state.popup_open || ctrl.state.popup_alpha > 0.05 {
+                let pl = ctrl.state.compute_popup_layout();
+                if pl.max_scroll > 0.0 {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                    let next = (ctrl.state.queue_scroll_target_y - delta * 36.0).clamp(0.0, pl.max_scroll);
+                    ctrl.state.queue_scroll_target_y = next;
+                    ctrl.state.queue_scroll_y = next;
+                    ctrl.request_repaint();
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let mut ctrl = cell.borrow_mut();
+            if wparam.0 == VK_ESCAPE.0 as usize {
+                if ctrl.state.single_zip_modal.visible {
+                    ctrl.handle_modal_cancel();
+                } else if ctrl.state.portable_modal.visible {
+                    ctrl.state.portable_modal.visible = false;
+                    ctrl.request_repaint();
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            let mut ctrl = cell.borrow_mut();
+            match wparam.0 {
+                TIMER_ANIM => ctrl.tick_animations(),
+                TIMER_BADGE_HIDE => {
+                    let _ = KillTimer(Some(hwnd), TIMER_BADGE_HIDE);
+                    if !ctrl.state.is_operation_running {
+                        ctrl.state.badge_visible = false;
+                        ctrl.state.target_byte_ratio = 0.0;
+                        ctrl.state.target_file_ratio = 0.0;
+                        ctrl.state.anim_byte_ratio = 0.0;
+                        ctrl.state.anim_file_ratio = 0.0;
+                        ctrl.sync_anim_timer();
+                        ctrl.request_repaint();
+                    }
+                }
+                TIMER_POPUP_CLOSE => {
+                    let _ = KillTimer(Some(hwnd), TIMER_POPUP_CLOSE);
+                    if !ctrl.state.popup_pinned {
+                        ctrl.state.popup_open = false;
+                        ctrl.sync_anim_timer();
+                        ctrl.request_repaint();
+                    }
+                }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_APP_EVENT => {
+            cell.borrow_mut().drain_events();
+            return LRESULT(0);
+        }
+        WM_APP_MODAL_SUBMIT => {
+            cell.borrow_mut().handle_modal_submit();
+            return LRESULT(0);
+        }
+        WM_APP_MODAL_CANCEL => {
+            cell.borrow_mut().handle_modal_cancel();
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            let ctrl = cell.borrow();
+            if let Some(token) = &ctrl.cancel_token {
+                token.cancel();
+            }
+            drop(ctrl);
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut RefCell<AppController>;
+            if !ptr.is_null() {
+                let boxed = Box::from_raw(ptr);
+                let ctrl = boxed.into_inner();
+                let _ = DeleteObject(ctrl.edit_bg_brush.into());
+                if let Some(f) = ctrl.edit_font {
+                    let _ = DeleteObject(f.into());
+                }
+                let _ = DeleteObject(ctrl.bg_brush.into());
+                if let Some(ic) = ctrl.icon_small {
+                    let _ = DestroyIcon(ic);
+                }
+                if let Some(ic) = ctrl.icon_big {
+                    let _ = DestroyIcon(ic);
+                }
+            }
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn main() {
-    // Custom panic hook: logs panic to %APPDATA%\ArchiveHelper\crash.log and shows a native MessageBox
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("ArchiveHelper encountered a fatal error:\n\n{}\n", info);
         if let Ok(app_data) = std::env::var("APPDATA") {
             let log_dir = std::path::PathBuf::from(app_data).join("ArchiveHelper");
             let _ = std::fs::create_dir_all(&log_dir);
-            let log_path = log_dir.join("crash.log");
-            let _ = std::fs::write(&log_path, &msg);
+            let _ = std::fs::write(log_dir.join("crash.log"), &msg);
         }
-        #[cfg(target_os = "windows")]
+        let title = HSTRING::from("Archive Helper Error");
+        let text = HSTRING::from(&msg);
         unsafe {
-            use std::os::windows::ffi::OsStrExt;
-            let title: Vec<u16> = std::ffi::OsStr::new("Archive Helper Error")
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            let text: Vec<u16> = std::ffi::OsStr::new(&msg)
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                None,
-                windows::core::PCWSTR(text.as_ptr()),
-                windows::core::PCWSTR(title.as_ptr()),
-                windows::Win32::UI::WindowsAndMessaging::MB_OK
-                    | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
-            );
+            MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR);
         }
     }));
 
-    let app_state = AppState::new();
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(app_state)
-        .invoke_handler(tauri::generate_handler![
-            commands::load_settings,
-            commands::save_settings,
-            commands::pick_folder,
-            commands::get_default_zip_name,
-            commands::validate_archive_name,
-            commands::cancel_operation,
-            commands::set_always_on_top,
-            commands::is_running_as_admin,
-            commands::restart_as_admin,
-            commands::start_zip_batch,
-            commands::start_unzip_batch,
-            commands::exit_app,
-            commands::get_update_state,
-            commands::check_for_update,
-            commands::download_update,
-            commands::install_update,
-        ])
-        .setup(|app| {
-            let window = match app.get_webview_window("main") {
-                Some(w) => w,
-                None => match app.webview_windows().into_iter().next() {
-                    Some((_, w)) => w,
-                    None => return Err("No webview window found during startup".into()),
-                },
-            };
+    let settings = AppSettings::load();
+    let is_admin = unsafe { IsUserAnAdmin().as_bool() };
 
-            if let Some(icon) = app.default_window_icon() {
-                let _ = window.set_icon(icon.clone());
+    unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap();
+        let bg_brush = CreateSolidBrush(COLORREF(0x00161616));
+        let edit_bg_brush = CreateSolidBrush(COLORREF(0x00242424));
+        let class_name = w!("ArchiveHelperNativeClass");
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: Default::default(),
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: bg_brush,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let ex_style = WS_EX_APPWINDOW;
+        let sys_dpi = GetDpiForSystem();
+        let scale = if sys_dpi > 0 { sys_dpi as f32 / 96.0 } else { 1.0 };
+
+        let mut win_rect = RECT {
+            left: 0,
+            top: 0,
+            right: (WINDOW_WIDTH * scale).round() as i32,
+            bottom: (WINDOW_HEIGHT * scale).round() as i32,
+        };
+        let _ = AdjustWindowRectExForDpi(&mut win_rect, style, false, ex_style, sys_dpi);
+        let win_w = win_rect.right - win_rect.left;
+        let win_h = win_rect.bottom - win_rect.top;
+
+        let mut x = CW_USEDEFAULT;
+        let mut y = CW_USEDEFAULT;
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            x = work.left + ((work.right - work.left) - win_w) / 2;
+            y = work.top + ((work.bottom - work.top) - win_h) / 2;
+        }
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name,
+            w!("Archive Helper"),
+            style,
+            x,
+            y,
+            win_w,
+            win_h,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("Failed to create window");
+
+        let dark_mode: i32 = 1;
+        let caption_color: u32 = 0x00161616;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const _ as _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_color as *const _ as _,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let (icon_small, icon_big) = load_ico_pair(ICON_ICO);
+        if let Some(ic) = icon_small {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ic.0 as isize)));
+        }
+        if let Some(ic) = icon_big {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
+        }
+
+        if settings.always_on_top {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+
+        let renderer = Renderer::new(hwnd).expect("Failed to initialize Direct2D");
+        let mut state = UiState::new(settings, is_admin);
+        state.checkboxes = renderer.compute_checkbox_layouts();
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let sink = make_event_sink(event_tx, hwnd.0 as isize, WM_APP_EVENT);
+
+        let controller = Box::new(RefCell::new(AppController {
+            hwnd,
+            edit_hwnd: None,
+            edit_bg_brush,
+            edit_font: None,
+            bg_brush,
+            renderer,
+            state,
+            event_rx,
+            sink: sink.clone(),
+            updater: None,
+            cancel_token: None,
+            tracking_mouse: false,
+            anim_timer_active: false,
+            icon_small,
+            icon_big,
+        }));
+
+        let controller_ptr = Box::into_raw(controller);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, controller_ptr as isize);
+
+        // Reveal and synchronously paint the first frame with zero white flash
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+
+        // Initialize OLE drag-and-drop and background updater AFTER the window is painted
+        let _ = OleInitialize(None);
+        let drop_target: IDropTarget = NativeDropTarget::new(hwnd, sink.clone()).into();
+        let _ = RegisterDragDrop(hwnd, &drop_target);
+        (*controller_ptr).borrow_mut().updater = Some(UpdaterManager::new(sink));
+
+        std::thread::spawn(|| {
+            updater::cleanup_portable_update_artifacts();
+            let cleaned = archive_helper_core::cleanup_orphaned_temp_files();
+            if !cleaned.is_empty() {
+                eprintln!(
+                    "Cleaned up {} orphaned temporary file(s) from previous session",
+                    cleaned.len()
+                );
             }
+        });
 
-            std::thread::spawn(|| {
-                updater::cleanup_portable_update_artifacts();
-                let cleaned = archive_helper_core::cleanup_orphaned_temp_files();
-                if !cleaned.is_empty() {
-                    eprintln!(
-                        "Cleaned up {} orphaned temporary file(s) from previous session",
-                        cleaned.len()
-                    );
-                }
-            });
-
-            updater::start_background_poller(app.handle().clone());
-
-            let always_on_top = app
-                .state::<AppState>()
-                .settings
-                .lock()
-                .unwrap()
-                .always_on_top;
-            if always_on_top {
-                let _ = window.set_always_on_top(true);
-            }
-
-            // Windows 11/10 DWM dark mode and caption color (#161616)
-            #[cfg(target_os = "windows")]
-            {
-                if let Ok(hwnd) = window.hwnd() {
-                    use windows::Win32::Foundation::HWND;
-                    use windows::Win32::Graphics::Dwm::{
-                        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    };
-                    use windows::Win32::UI::WindowsAndMessaging::{
-                        GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX,
-                    };
-                    let hwnd = HWND(hwnd.0 as _);
-                    let dark_mode: i32 = 1;
-                    let caption_color: u32 = 0x00161616; // COLORREF 0x00BBGGRR matching #161616
-                    unsafe {
-                        let current_style = GetWindowLongW(hwnd, GWL_STYLE);
-                        let _ = SetWindowLongW(
-                            hwnd,
-                            GWL_STYLE,
-                            current_style & !(WS_MAXIMIZEBOX.0 as i32),
-                        );
-
-                        let _ = DwmSetWindowAttribute(
-                            hwnd,
-                            DWMWA_USE_IMMERSIVE_DARK_MODE,
-                            &dark_mode as *const _ as _,
-                            std::mem::size_of::<i32>() as u32,
-                        );
-                        let _ = DwmSetWindowAttribute(
-                            hwnd,
-                            DWMWA_CAPTION_COLOR,
-                            &caption_color as *const _ as _,
-                            std::mem::size_of::<u32>() as u32,
-                        );
-                    }
-                }
-            }
-
-            let window_clone = window.clone();
-            let app_handle_close = app.handle().clone();
-            window.on_window_event(move |event| {
-                if let WindowEvent::CloseRequested { .. } = event {
-                    if let Some(token) = app_handle_close
-                        .state::<AppState>()
-                        .current_cancel_token
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                    {
-                        token.cancel();
-                    }
-                }
-
-                if let WindowEvent::DragDrop(ref dd) = event {
-                    let scale = window_clone.scale_factor().unwrap_or(1.0);
-                    match dd {
-                        DragDropEvent::Enter { paths, position } => {
-                            let str_paths: Vec<String> = paths
-                                .iter()
-                                .map(|p: &PathBuf| p.to_string_lossy().to_string())
-                                .collect();
-                            let _ = window_clone.emit(
-                                "window-drag-enter",
-                                DragFilesPayload {
-                                    paths: str_paths,
-                                    x: position.x / scale,
-                                    y: position.y / scale,
-                                },
-                            );
-                        }
-                        DragDropEvent::Over { position } => {
-                            let _ = window_clone.emit(
-                                "window-drag-over",
-                                DragPositionPayload {
-                                    x: position.x / scale,
-                                    y: position.y / scale,
-                                },
-                            );
-                        }
-                        DragDropEvent::Drop { paths, position } => {
-                            let str_paths: Vec<String> = paths
-                                .iter()
-                                .map(|p: &PathBuf| p.to_string_lossy().to_string())
-                                .collect();
-                            let _ = window_clone.emit(
-                                "window-drag-drop",
-                                DragFilesPayload {
-                                    paths: str_paths,
-                                    x: position.x / scale,
-                                    y: position.y / scale,
-                                },
-                            );
-                        }
-                        DragDropEvent::Leave => {
-                            let _ = window_clone.emit("window-drag-leave", ());
-                        }
-                        _ => {}
-                    }
-                }
-            });
-
-            Ok(())
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
 }
