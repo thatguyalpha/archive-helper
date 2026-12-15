@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use archive_helper_core::progress::CancellationToken;
 use serde::{Deserialize, Serialize};
+use crate::updater::UpdaterManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -75,6 +76,7 @@ impl AppSettings {
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub current_cancel_token: Mutex<Option<Arc<CancellationToken>>>,
+    pub updater: Arc<UpdaterManager>,
 }
 
 impl AppState {
@@ -82,6 +84,7 @@ impl AppState {
         Self {
             settings: Mutex::new(AppSettings::load()),
             current_cancel_token: Mutex::new(None),
+            updater: Arc::new(UpdaterManager::new()),
         }
     }
 }

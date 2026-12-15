@@ -10,6 +10,10 @@ path = "src/main.rs"
 [dependencies]
 archive-helper-core = { path = "../archive-helper-core" }
 tauri = { version = "2", default-features = false, features = ["wry"] }
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
+semver = "1.0"
+sha2 = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }

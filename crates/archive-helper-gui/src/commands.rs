@@ -425,6 +425,32 @@ pub fn exit_app(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
+#[tauri::command]
+pub async fn get_update_state(
+    state: State<'_, AppState>,
+) -> Result<crate::updater::UpdateStatePayload, String> {
+    Ok(state.updater.snapshot().await)
+}
+
+#[tauri::command]
+pub async fn check_for_update(
+    app: AppHandle,
+) -> Result<crate::updater::UpdateStatePayload, String> {
+    crate::updater::check_for_update_inner(&app, false).await
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+) -> Result<crate::updater::UpdateStatePayload, String> {
+    crate::updater::download_update_inner(&app).await
+}
+
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    crate::updater::install_update_inner(&app).await
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn start_zip_batch(
