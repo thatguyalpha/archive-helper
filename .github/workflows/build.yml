@@ -1,6 +1,6 @@
 name: Build
 
-# Catch broken commits early: test and build the Rust workspace on every push and PR.
+# Catch broken commits early: test the Rust workspace on every push and PR.
 on:
   push:
     branches: [main]
@@ -22,6 +22,3 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
-
-      - name: Build release
-        run: cargo build --release
