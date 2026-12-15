@@ -629,7 +629,7 @@ fn extract_one_file(
     Ok(())
 }
 
-/// Extracts a `.zip`, `.osz`, or `.osk` archive.
+/// Extracts a `.zip`, `.osz`, `.osk`, `.qp`, or `.qs` archive.
 pub fn extract_archive(
     archive_path: &Path,
     options: &UnzipOptions,
@@ -639,7 +639,7 @@ pub fn extract_archive(
     extract_archive_with_id(archive_path, options, cancellation, progress_tx, None)
 }
 
-/// Extracts a `.zip`, `.osz`, or `.osk` archive with an optional caller-supplied `operation_id`.
+/// Extracts a `.zip`, `.osz`, `.osk`, `.qp`, or `.qs` archive with an optional caller-supplied `operation_id`.
 pub fn extract_archive_with_id(
     archive_path: &Path,
     options: &UnzipOptions,

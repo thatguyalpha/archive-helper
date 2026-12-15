@@ -31,7 +31,7 @@ const DEFAULT_DOS_DATE: u16 = 0x0021; // 1980-01-01
 pub struct ZipOptions {
     /// Whether to delete original source files/folders after successful archive creation.
     pub delete_original: bool,
-    /// Automatically predict archive extension (.osz for beatmaps, .osk for skins, .zip otherwise).
+    /// Automatically predict archive extension (.osz/.qp for beatmaps, .osk/.qs for skins, .zip otherwise).
     pub predict_ext: bool,
     /// Preserve the latest modification timestamp from source entries onto the archive and its entries.
     pub keep_mtime: bool,
@@ -979,7 +979,7 @@ fn stream_large_file(
     outcome
 }
 
-/// Creates an uncompressed ("Store") `.zip`, `.osz`, or `.osk` archive from `sources`.
+/// Creates an uncompressed ("Store") `.zip`, `.osz`, `.osk`, `.qp`, or `.qs` archive from `sources`.
 pub fn create_archive(
     sources: &[PathBuf],
     custom_name: Option<&str>,
@@ -990,7 +990,7 @@ pub fn create_archive(
     create_archive_with_id(sources, custom_name, options, cancellation, progress_tx, None)
 }
 
-/// Creates an uncompressed ("Store") `.zip`, `.osz`, or `.osk` archive from `sources`
+/// Creates an uncompressed ("Store") `.zip`, `.osz`, `.osk`, `.qp`, or `.qs` archive from `sources`
 /// with an optional caller-supplied `operation_id` for progress updates.
 pub fn create_archive_with_id(
     sources: &[PathBuf],
@@ -1015,7 +1015,7 @@ pub fn create_archive_with_id(
     )
 }
 
-/// Creates an uncompressed ("Store") `.zip`, `.osz`, or `.osk` archive from an existing `PreScanResult`.
+/// Creates an uncompressed ("Store") `.zip`, `.osz`, `.osk`, `.qp`, or `.qs` archive from an existing `PreScanResult`.
 pub fn create_archive_from_scan(
     sources: &[PathBuf],
     scan_result: PreScanResult,
@@ -1035,7 +1035,7 @@ pub fn create_archive_from_scan(
     )
 }
 
-/// Creates an uncompressed ("Store") `.zip`, `.osz`, or `.osk` archive from an existing `PreScanResult`
+/// Creates an uncompressed ("Store") `.zip`, `.osz`, `.osk`, `.qp`, or `.qs` archive from an existing `PreScanResult`
 /// with an optional caller-supplied `operation_id` for progress updates.
 pub fn create_archive_from_scan_with_id(
     sources: &[PathBuf],
@@ -1606,7 +1606,7 @@ mod tests {
         std::fs::create_dir(&folder)?;
 
         let mut osu = File::create(folder.join("map.osu"))?;
-        osu.write_all(b"[General]\n")?;
+        osu.write_all(b"osu file format v14\n[General]\nAudioFilename: audio.mp3\n")?;
 
         let options = ZipOptions {
             predict_ext: true,

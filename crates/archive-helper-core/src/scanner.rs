@@ -30,6 +30,8 @@ pub enum ArchiveExtension {
     Zip,
     Osz,
     Osk,
+    Qp,
+    Qs,
 }
 
 impl ArchiveExtension {
@@ -38,6 +40,8 @@ impl ArchiveExtension {
             ArchiveExtension::Zip => ".zip",
             ArchiveExtension::Osz => ".osz",
             ArchiveExtension::Osk => ".osk",
+            ArchiveExtension::Qp => ".qp",
+            ArchiveExtension::Qs => ".qs",
         }
     }
 }
@@ -106,8 +110,7 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
     let mut total_files = 0usize;
     let mut total_dirs = 0usize;
     let mut max_modified: Option<SystemTime> = None;
-    let mut has_osu = false;
-    let mut has_ini = false;
+    let mut detector = ExtensionDetector::default();
 
     let is_multi_source = filtered_sources.len() > 1;
 
@@ -176,8 +179,7 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                     total_bytes += batch.total_bytes;
                     total_files += batch.total_files;
                     total_dirs += batch.total_dirs;
-                    has_osu |= batch.has_osu;
-                    has_ini |= batch.has_ini;
+                    detector.merge(&batch.detector);
                     if let Some(m) = batch.max_modified {
                         max_modified = Some(match max_modified {
                             Some(cur) => cur.max(m),
@@ -211,7 +213,7 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                 total_files += 1;
 
                 if predict_ext {
-                    update_extension_flags(file_name.as_bytes(), &mut has_osu, &mut has_ini);
+                    detector.observe_root_file(file_name.as_bytes(), src);
                 }
 
                 entries.push(DiscoveredEntry {
@@ -311,13 +313,8 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                         total_bytes += size;
                         total_files += 1;
 
-                        if predict_ext {
-                            let lower = rel_str.to_ascii_lowercase();
-                            if lower.ends_with(".osu") {
-                                has_osu = true;
-                            } else if lower.ends_with(".ini") && !lower.ends_with("desktop.ini") {
-                                has_ini = true;
-                            }
+                        if predict_ext && !archive_path.contains('/') {
+                            detector.observe_root_file(archive_path.as_bytes(), entry_path);
                         }
                     } else {
                         total_dirs += 1;
@@ -349,12 +346,7 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                 total_files += 1;
 
                 if predict_ext {
-                    let lower = file_name.to_ascii_lowercase();
-                    if lower.ends_with(".osu") {
-                        has_osu = true;
-                    } else if lower.ends_with(".ini") && !lower.ends_with("desktop.ini") {
-                        has_ini = true;
-                    }
+                    detector.observe_root_file(file_name.as_bytes(), src);
                 }
 
                 entries.push(DiscoveredEntry {
@@ -368,17 +360,7 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
         }
     }
 
-    let predicted_extension = if predict_ext {
-        if has_osu {
-            ArchiveExtension::Osz
-        } else if has_ini {
-            ArchiveExtension::Osk
-        } else {
-            ArchiveExtension::Zip
-        }
-    } else {
-        ArchiveExtension::Zip
-    };
+    let predicted_extension = detector.predicted_extension(predict_ext);
 
     Ok(PreScanResult {
         entries,
@@ -389,6 +371,401 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
         predicted_extension,
         selection_root,
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkinIniKind {
+    Osu,
+    Quaver,
+}
+
+#[derive(Default)]
+struct ExtensionDetector {
+    has_osu: bool,
+    has_qua: bool,
+    has_osu_skin_ini: bool,
+    has_quaver_skin_ini: bool,
+    has_hitcircle: bool,
+    has_skin_companion: bool,
+}
+
+impl ExtensionDetector {
+    fn observe_root_file(&mut self, name_bytes: &[u8], disk_path: &Path) {
+        if !self.has_osu && ends_with_ignore_ascii_case(name_bytes, b".osu") {
+            if is_valid_osu_beatmap_file(disk_path) {
+                self.has_osu = true;
+            }
+            return;
+        }
+        if !self.has_qua && ends_with_ignore_ascii_case(name_bytes, b".qua") {
+            if is_valid_quaver_map_file(disk_path) {
+                self.has_qua = true;
+            }
+            return;
+        }
+        if self.has_osu || self.has_qua {
+            return;
+        }
+        if !self.has_osu_skin_ini
+            && !self.has_quaver_skin_ini
+            && name_bytes.eq_ignore_ascii_case(b"skin.ini")
+        {
+            match detect_skin_ini_kind_file(disk_path) {
+                Some(SkinIniKind::Osu) => self.has_osu_skin_ini = true,
+                Some(SkinIniKind::Quaver) => self.has_quaver_skin_ini = true,
+                None => {}
+            }
+            return;
+        }
+        if !self.has_osu_skin_ini && !self.has_quaver_skin_ini {
+            if name_bytes.eq_ignore_ascii_case(b"hitcircle.png")
+                || name_bytes.eq_ignore_ascii_case(b"hitcircle@2x.png")
+            {
+                self.has_hitcircle = true;
+            } else if name_bytes.eq_ignore_ascii_case(b"approachcircle.png")
+                || name_bytes.eq_ignore_ascii_case(b"approachcircle@2x.png")
+                || name_bytes.eq_ignore_ascii_case(b"hitcircleoverlay.png")
+                || name_bytes.eq_ignore_ascii_case(b"hitcircleoverlay@2x.png")
+                || name_bytes.eq_ignore_ascii_case(b"scorebar-bg.png")
+                || name_bytes.eq_ignore_ascii_case(b"scorebar-bg@2x.png")
+                || name_bytes.eq_ignore_ascii_case(b"spinner-approachcircle.png")
+                || name_bytes.eq_ignore_ascii_case(b"spinner-approachcircle@2x.png")
+            {
+                self.has_skin_companion = true;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.has_osu |= other.has_osu;
+        self.has_qua |= other.has_qua;
+        self.has_osu_skin_ini |= other.has_osu_skin_ini;
+        self.has_quaver_skin_ini |= other.has_quaver_skin_ini;
+        self.has_hitcircle |= other.has_hitcircle;
+        self.has_skin_companion |= other.has_skin_companion;
+    }
+
+    fn predicted_extension(&self, predict_ext: bool) -> ArchiveExtension {
+        if !predict_ext {
+            return ArchiveExtension::Zip;
+        }
+        if self.has_osu {
+            ArchiveExtension::Osz
+        } else if self.has_qua {
+            ArchiveExtension::Qp
+        } else if self.has_osu_skin_ini || (self.has_hitcircle && self.has_skin_companion) {
+            ArchiveExtension::Osk
+        } else if self.has_quaver_skin_ini {
+            ArchiveExtension::Qs
+        } else {
+            ArchiveExtension::Zip
+        }
+    }
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(haystack: &[u8], suffix: &[u8]) -> bool {
+    haystack.len() >= suffix.len()
+        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn read_prefix_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = crate::fs::open_resilient_read(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let mut read_total = 0usize;
+    while read_total < max_bytes {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(read_total);
+    Some(buf)
+}
+
+fn decode_ini_text(raw: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        let (chunks, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = chunks.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&units))
+    } else if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        let (chunks, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = chunks.iter().map(|&c| u16::from_be_bytes(c)).collect();
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&units))
+    } else if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest)
+    } else {
+        String::from_utf8_lossy(raw)
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn is_valid_osu_beatmap_bytes(raw: &[u8]) -> bool {
+    let text = decode_ini_text(raw);
+    let trimmed = text.trim_start_matches(['\u{FEFF}', ' ', '\t', '\r', '\n']);
+    let head = trimmed.as_bytes();
+    const MAGIC: &[u8] = b"osu file format v";
+    if head.len() >= MAGIC.len() && head[..MAGIC.len()].eq_ignore_ascii_case(MAGIC) {
+        return true;
+    }
+    let has_general = text
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("[General]"));
+    if !has_general {
+        return false;
+    }
+    text.lines().any(|line| {
+        let s = line.trim();
+        s.eq_ignore_ascii_case("[Metadata]")
+            || s.eq_ignore_ascii_case("[Difficulty]")
+            || s.eq_ignore_ascii_case("[TimingPoints]")
+            || s.eq_ignore_ascii_case("[HitObjects]")
+            || (s.len() >= 14 && s.as_bytes()[..14].eq_ignore_ascii_case(b"AudioFilename:"))
+    })
+}
+
+fn is_valid_osu_beatmap_file(path: &Path) -> bool {
+    let Some(raw) = read_prefix_bytes(path, 4096) else {
+        return false;
+    };
+    is_valid_osu_beatmap_bytes(&raw)
+}
+
+fn is_valid_quaver_map_bytes(raw: &[u8]) -> bool {
+    let text = decode_ini_text(raw);
+    let mut has_audio_file = false;
+    let mut has_mode = false;
+    let mut has_structure = false;
+
+    for raw_line in text.lines().take(120) {
+        let s = raw_line.trim();
+        if s.starts_with("AudioFile:") {
+            has_audio_file = true;
+        } else if let Some(rest) = s.strip_prefix("Mode:") {
+            let mode = rest.trim();
+            if mode.starts_with("Keys") {
+                has_mode = true;
+            }
+        } else if s.starts_with("TimingPoints:")
+            || s.starts_with("HitObjects:")
+            || s.starts_with("DifficultyName:")
+            || s.starts_with("MapSetId:")
+            || s.starts_with("Creator:")
+        {
+            has_structure = true;
+        }
+        if has_audio_file && has_mode && has_structure {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_quaver_map_file(path: &Path) -> bool {
+    let Some(raw) = read_prefix_bytes(path, 4096) else {
+        return false;
+    };
+    is_valid_quaver_map_bytes(&raw)
+}
+
+fn is_valid_ini_key(key: &str) -> bool {
+    let k = key.trim();
+    if k.is_empty() || k.len() > 40 {
+        return false;
+    }
+    let mut bytes = k.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b' ')
+}
+
+fn is_known_osu_skin_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "name"
+            | "author"
+            | "version"
+            | "animationframerate"
+            | "allowsliderballtint"
+            | "cursorcentre"
+            | "cursorexpand"
+            | "cursorrotate"
+            | "cursortrailrotate"
+            | "hitcircleoverlayabovenumber"
+            | "layeredhitsounds"
+            | "sliderballflip"
+            | "sliderballframes"
+            | "sliderstyle"
+            | "spinnerfadeplayfield"
+            | "spinnerfrequency"
+            | "spinnernoblink"
+            | "hitcircleprefix"
+            | "scoreprefix"
+            | "comboprefix"
+            | "keys"
+            | "columnwidth"
+            | "columnstart"
+            | "columnlinecolor"
+            | "hitposition"
+            | "scoreposition"
+            | "comboposition"
+            | "upsidedown"
+            | "judgementline"
+            | "specialstyle"
+            | "comborandom"
+            | "slidertrackoverride"
+            | "sliderborder"
+            | "songselectactive"
+            | "songselectinactive"
+            | "menuglow"
+            | "inputoverlaytext"
+    ) || k.starts_with("combo")
+        || k.starts_with("noteimage")
+        || k.starts_with("keyimage")
+        || k.starts_with("stage")
+}
+
+fn is_known_quaver_skin_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "name"
+            | "author"
+            | "version"
+            | "defaultskin"
+            | "columnsize"
+            | "columnalignment"
+            | "hitposoffsety"
+            | "receptorposoffsety"
+            | "drawlongnoteend"
+            | "notepadding"
+            | "stagereceptorpadding"
+            | "centercursor"
+            | "colorobjectsbysnapdistance"
+            | "backgroundlinecolor"
+            | "foregroundlinecolor"
+            | "bgmaskalpha"
+    )
+}
+
+fn detect_skin_ini_kind_bytes(raw: &[u8]) -> Option<SkinIniKind> {
+    let text = decode_ini_text(raw);
+    let mut has_osu_section = false;
+    let mut has_quaver_section = false;
+    let mut colon_kv = 0usize;
+    let mut eq_kv = 0usize;
+    let mut osu_key_hits = 0usize;
+    let mut quaver_key_hits = 0usize;
+
+    for raw_line in text.lines().take(300) {
+        let s = raw_line.trim();
+        if s.is_empty() || s.starts_with("//") || s.startswith_or_comment() {
+            continue;
+        }
+        if contains_ascii_ignore_case(s, "[general]") {
+            has_osu_section = true;
+            has_quaver_section = true;
+            continue;
+        }
+        if contains_ascii_ignore_case(s, "[colours]")
+            || contains_ascii_ignore_case(s, "[fonts]")
+            || contains_ascii_ignore_case(s, "[mania]")
+            || contains_ascii_ignore_case(s, "[catchthebeat]")
+        {
+            has_osu_section = true;
+            continue;
+        }
+        if s.eq_ignore_ascii_case("[4k]")
+            || s.eq_ignore_ascii_case("[7k]")
+            || s.eq_ignore_ascii_case("[menuborder]")
+            || s.eq_ignore_ascii_case("[customize]")
+        {
+            has_quaver_section = true;
+            continue;
+        }
+        if s.starts_with('[') && s.ends_with(']') {
+            continue;
+        }
+
+        let colon_pos = s.find(':');
+        let eq_pos = s.find('=');
+        match (colon_pos, eq_pos) {
+            (Some(c), None) => {
+                let key = &s[..c];
+                if is_valid_ini_key(key) {
+                    colon_kv += 1;
+                    if is_known_osu_skin_key(key) {
+                        osu_key_hits += 1;
+                    }
+                }
+            }
+            (Some(c), Some(e)) if c < e => {
+                let key = &s[..c];
+                if is_valid_ini_key(key) {
+                    colon_kv += 1;
+                    if is_known_osu_skin_key(key) {
+                        osu_key_hits += 1;
+                    }
+                }
+            }
+            (Some(_), Some(e)) | (None, Some(e)) => {
+                let key = &s[..e];
+                if is_valid_ini_key(key) {
+                    eq_kv += 1;
+                    if is_known_quaver_skin_key(key) {
+                        quaver_key_hits += 1;
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    if (colon_kv > 0 && eq_kv == 0)
+        || (colon_kv >= 2 && osu_key_hits >= 1)
+        || (has_osu_section && colon_kv > eq_kv)
+    {
+        return Some(SkinIniKind::Osu);
+    }
+
+    if eq_kv > colon_kv && (has_quaver_section || quaver_key_hits >= 2) {
+        return Some(SkinIniKind::Quaver);
+    }
+
+    None
+}
+
+trait CommentLineExt {
+    fn startswith_or_comment(&self) -> bool;
+}
+
+impl CommentLineExt for str {
+    #[inline]
+    fn startswith_or_comment(&self) -> bool {
+        self.starts_with(';') || self.starts_with('#')
+    }
+}
+
+fn detect_skin_ini_kind_file(path: &Path) -> Option<SkinIniKind> {
+    let raw = read_prefix_bytes(path, 16 * 1024)?;
+    detect_skin_ini_kind_bytes(&raw)
 }
 
 #[cfg(windows)]
@@ -421,8 +798,7 @@ struct WorkerAccum {
     total_files: usize,
     total_dirs: usize,
     max_modified: Option<SystemTime>,
-    has_osu: bool,
-    has_ini: bool,
+    detector: ExtensionDetector,
 }
 
 #[cfg(windows)]
@@ -449,25 +825,6 @@ fn is_archive_helper_temp_wide(name_w: &[u16]) -> bool {
 fn is_archive_helper_temp_os_name(name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     bytes.len() >= 20 && bytes.starts_with(b".archive-helper-") && bytes.ends_with(b".tmp")
-}
-
-#[cfg(windows)]
-#[inline]
-fn ends_with_ignore_ascii_case(haystack: &[u8], suffix: &[u8]) -> bool {
-    haystack.len() >= suffix.len()
-        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-}
-
-#[cfg(windows)]
-#[inline]
-fn update_extension_flags(name_bytes: &[u8], has_osu: &mut bool, has_ini: &mut bool) {
-    if ends_with_ignore_ascii_case(name_bytes, b".osu") {
-        *has_osu = true;
-    } else if ends_with_ignore_ascii_case(name_bytes, b".ini")
-        && !name_bytes.eq_ignore_ascii_case(b"desktop.ini")
-    {
-        *has_ini = true;
-    }
 }
 
 #[cfg(windows)]
@@ -688,12 +1045,9 @@ fn scan_dir_worker<'scope>(
                                 acc.total_bytes += size;
                                 acc.total_files += 1;
 
-                                if predict_ext {
-                                    update_extension_flags(
-                                        child_name_str.as_bytes(),
-                                        &mut acc.has_osu,
-                                        &mut acc.has_ini,
-                                    );
+                                if predict_ext && dir.rel_prefix.is_empty() {
+                                    acc.detector
+                                        .observe_root_file(child_name_str.as_bytes(), &child_disk);
                                 }
 
                                 acc.entries.push(DiscoveredEntry {
@@ -778,7 +1132,7 @@ mod tests {
         std::fs::create_dir(&beatmap_folder)?;
 
         let mut osu_file = File::create(beatmap_folder.join("song.osu"))?;
-        osu_file.write_all(b"[General]\nMode: 0\n")?;
+        osu_file.write_all(b"osu file format v14\n\n[General]\nMode: 0\n")?;
         osu_file.sync_all()?;
         drop(osu_file);
 
@@ -801,7 +1155,7 @@ mod tests {
         std::fs::create_dir(&skin_folder)?;
 
         let mut skin_ini = File::create(skin_folder.join("skin.ini"))?;
-        skin_ini.write_all(b"[Skin]\nName: Cool\n")?;
+        skin_ini.write_all(b"[General]\nName: Cool\nAuthor: Tester\n")?;
 
         let result = scan_sources(&[skin_folder], true)?;
         assert_eq!(result.predicted_extension, ArchiveExtension::Osk);
@@ -948,36 +1302,171 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_extension_prediction_case_and_desktop_ini() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn test_scan_extension_prediction_accuracy() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
 
-        // Folder with only Desktop.ini -> Zip (not Osk)
-        let desktop_only = dir.path().join("DesktopOnly");
-        std::fs::create_dir(&desktop_only)?;
-        std::fs::write(desktop_only.join("Desktop.INI"), b"[.ShellClassInfo]")?;
-        let res_desktop = scan_sources(&[desktop_only], true)?;
-        assert_eq!(res_desktop.predicted_extension, ArchiveExtension::Zip);
+        // 1. Game folder with config.ini (like Factorio\config\config.ini) or Desktop.ini -> Zip
+        let game_dir = dir.path().join("FactorioLike");
+        std::fs::create_dir_all(game_dir.join("config"))?;
+        std::fs::write(game_dir.join("Desktop.INI"), b"[.ShellClassInfo]")?;
+        std::fs::write(game_dir.join("config").join("config.ini"), b"[graphics]\nvsync=true\n")?;
+        assert_eq!(
+            scan_sources(&[game_dir], true)?.predicted_extension,
+            ArchiveExtension::Zip
+        );
 
-        // Nested uppercase .INI -> Osk
-        let nested_ini = dir.path().join("NestedSkin");
-        std::fs::create_dir_all(nested_ini.join("sub"))?;
-        std::fs::write(nested_ini.join("desktop.ini"), b"ignored")?;
-        std::fs::write(nested_ini.join("sub").join("SKIN.INI"), b"[Skin]")?;
-        let res_ini = scan_sources(&[nested_ini], true)?;
-        assert_eq!(res_ini.predicted_extension, ArchiveExtension::Osk);
+        // 2. Quaver skin.ini (= syntax + [General]/[4K]) -> Qs; unrelated skin.ini -> Zip
+        let quaver_skin = dir.path().join("QuaverSkin");
+        std::fs::create_dir(&quaver_skin)?;
+        std::fs::write(
+            quaver_skin.join("skin.ini"),
+            b"[General]\nName = Pl0x: Quaver Port\nAuthor = Someone\n[4K]\nDefaultSkin = Bar\n",
+        )?;
+        assert_eq!(
+            scan_sources(&[quaver_skin], true)?.predicted_extension,
+            ArchiveExtension::Qs
+        );
 
-        // Uppercase .OSU overrides .ini -> Osz
+        let generic_skin_ini = dir.path().join("GenericSkinIni");
+        std::fs::create_dir(&generic_skin_ini)?;
+        std::fs::write(
+            generic_skin_ini.join("skin.ini"),
+            b"[Rainmeter]\nUpdate=1000\nBackgroundMode=2\n",
+        )?;
+        assert_eq!(
+            scan_sources(&[generic_skin_ini], true)?.predicted_extension,
+            ArchiveExtension::Zip
+        );
+
+        // Quaver mapset (.qua YAML at root) -> Qp; fake .qua -> Zip
+        let quaver_map = dir.path().join("QuaverMap");
+        std::fs::create_dir(&quaver_map)?;
+        std::fs::write(
+            quaver_map.join("12.qua"),
+            b"AudioFile: audio.mp3\nMode: Keys7\nTimingPoints:\n  - StartTime: 0\n    Bpm: 205\n",
+        )?;
+        assert_eq!(
+            scan_sources(&[quaver_map], true)?.predicted_extension,
+            ArchiveExtension::Qp
+        );
+
+        let fake_qua = dir.path().join("FakeQua");
+        std::fs::create_dir(&fake_qua)?;
+        std::fs::write(fake_qua.join("bad.qua"), b"not a quaver map")?;
+        assert_eq!(
+            scan_sources(&[fake_qua], true)?.predicted_extension,
+            ArchiveExtension::Zip
+        );
+
+        // 3. Nested skin.ini or nested .osu (parent Skins/Songs folder or extra pack) -> Zip
+        let parent_skins = dir.path().join("SkinsParent");
+        std::fs::create_dir_all(parent_skins.join("SkinA"))?;
+        std::fs::write(
+            parent_skins.join("SkinA").join("skin.ini"),
+            b"[General]\nName: SkinA\n",
+        )?;
+        assert_eq!(
+            scan_sources(&[parent_skins], true)?.predicted_extension,
+            ArchiveExtension::Zip
+        );
+
+        let parent_songs = dir.path().join("SongsParent");
+        std::fs::create_dir_all(parent_songs.join("MapA"))?;
+        std::fs::write(
+            parent_songs.join("MapA").join("song.osu"),
+            b"osu file format v14\n[General]\nMode: 0\n",
+        )?;
+        assert_eq!(
+            scan_sources(&[parent_songs], true)?.predicted_extension,
+            ArchiveExtension::Zip
+        );
+
+        // 4. UTF-16 LE BOM osu! skin.ini and headerless/prefixed skin.ini -> Osk
+        let utf16_skin = dir.path().join("Utf16Skin");
+        std::fs::create_dir(&utf16_skin)?;
+        let utf16_text = "[General]\r\nName: Unicode Skin\r\nAuthor: Tester\r\n";
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in utf16_text.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(utf16_skin.join("SKIN.INI"), &utf16_bytes)?;
+        assert_eq!(
+            scan_sources(&[utf16_skin], true)?.predicted_extension,
+            ArchiveExtension::Osk
+        );
+
+        let quirk_skin = dir.path().join("QuirkSkin");
+        std::fs::create_dir(&quirk_skin)?;
+        std::fs::write(
+            quirk_skin.join("skin.ini"),
+            b"Name: Headerless Skin\nVersion: 2.7\nCursorExpand: 0\n",
+        )?;
+        assert_eq!(
+            scan_sources(&[quirk_skin], true)?.predicted_extension,
+            ArchiveExtension::Osk
+        );
+
+        // 5. Minimal asset-only osu! skin without skin.ini -> Osk
+        let asset_skin = dir.path().join("MinimalAssetSkin");
+        std::fs::create_dir(&asset_skin)?;
+        std::fs::write(asset_skin.join("hitcircle.png"), b"png")?;
+        std::fs::write(asset_skin.join("approachcircle.png"), b"png")?;
+        assert_eq!(
+            scan_sources(&[asset_skin], true)?.predicted_extension,
+            ArchiveExtension::Osk
+        );
+
+        // 6. Fake .osu file without beatmap header -> Zip
+        let fake_osu = dir.path().join("FakeOsu");
+        std::fs::create_dir(&fake_osu)?;
+        std::fs::write(fake_osu.join("notes.osu"), b"not an osu beatmap")?;
+        assert_eq!(
+            scan_sources(&[fake_osu], true)?.predicted_extension,
+            ArchiveExtension::Zip
+        );
+
+        // 7. Beatmap with custom bundled skin.ini -> Osz wins over Osk
         let osu_and_ini = dir.path().join("MixedMap");
-        std::fs::create_dir_all(osu_and_ini.join("inner"))?;
-        std::fs::write(osu_and_ini.join("skin.ini"), b"[Skin]")?;
-        std::fs::write(osu_and_ini.join("inner").join("Track.OSU"), b"[General]")?;
-        let res_osu = scan_sources(std::slice::from_ref(&osu_and_ini), true)?;
-        assert_eq!(res_osu.predicted_extension, ArchiveExtension::Osz);
+        std::fs::create_dir(&osu_and_ini)?;
+        std::fs::write(osu_and_ini.join("skin.ini"), b"[General]\nName: MapSkin\n")?;
+        std::fs::write(
+            osu_and_ini.join("Track.OSU"),
+            b"osu file format v14\n[General]\nMode: 0\n",
+        )?;
+        assert_eq!(
+            scan_sources(std::slice::from_ref(&osu_and_ini), true)?.predicted_extension,
+            ArchiveExtension::Osz
+        );
 
-        // predict_ext = false forces Zip
-        let res_no_pred = scan_sources(&[osu_and_ini], false)?;
-        assert_eq!(res_no_pred.predicted_extension, ArchiveExtension::Zip);
+        // 8. predict_ext = false forces Zip
+        assert_eq!(
+            scan_sources(&[osu_and_ini], false)?.predicted_extension,
+            ArchiveExtension::Zip
+        );
+
+        // 9. Multi-source files inside one skin folder -> Osk; two separate skin folders -> Zip
+        let multi_skin_files = dir.path().join("MultiFilesSkin");
+        std::fs::create_dir(&multi_skin_files)?;
+        let f_ini = multi_skin_files.join("skin.ini");
+        let f_cur = multi_skin_files.join("cursor.png");
+        std::fs::write(&f_ini, b"[General]\nName: Multi\n")?;
+        std::fs::write(&f_cur, b"png")?;
+        assert_eq!(
+            scan_sources(&[f_ini, f_cur], true)?.predicted_extension,
+            ArchiveExtension::Osk
+        );
+
+        let s1 = dir.path().join("Skin1");
+        let s2 = dir.path().join("Skin2");
+        std::fs::create_dir(&s1)?;
+        std::fs::create_dir(&s2)?;
+        std::fs::write(s1.join("skin.ini"), b"[General]\nName: S1\n")?;
+        std::fs::write(s2.join("skin.ini"), b"[General]\nName: S2\n")?;
+        assert_eq!(
+            scan_sources(&[s1, s2], true)?.predicted_extension,
+            ArchiveExtension::Zip
+        );
+
         Ok(())
     }
 
