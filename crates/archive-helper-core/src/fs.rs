@@ -12,13 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-/// Opens a file for reading using the most permissive sharing mode available on the OS.
-/// On Windows, this explicitly sets:
-/// - `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`
-/// - `FILE_FLAG_SEQUENTIAL_SCAN` for SSD/NVMe read-ahead cache optimization.
-///
-/// This prevents `ERROR_SHARING_VIOLATION` (0x20) when reading files currently open
-/// in text editors, media players, or games.
+/// Opens a file for reading with permissive sharing (`FILE_SHARE_READ | WRITE | DELETE`)
+/// and `FILE_FLAG_SEQUENTIAL_SCAN` on Windows so files open in other apps can still be read.
 pub fn open_resilient_read(path: &Path) -> std::io::Result<File> {
     let normalized = normalize_extended_path(path);
     let mut options = OpenOptions::new();
@@ -44,7 +39,6 @@ pub fn normalize_extended_path(path: &Path) -> PathBuf {
         let cleaned = clean_path_components(path);
         let path_str = cleaned.to_string_lossy();
 
-        // Already prefixed
         if path_str.starts_with(r"\\?\") || path_str.starts_with(r"\\.\") {
             return cleaned;
         }
@@ -55,12 +49,10 @@ pub fn normalize_extended_path(path: &Path) -> PathBuf {
             return PathBuf::from(format!(r"\\?\UNC\{}", unc_tail));
         }
 
-        // Standard drive path: C:\path... -> \\?\C:\path...
         if path.is_absolute() {
             return PathBuf::from(format!(r"\\?\{}", path_str));
         }
 
-        // For relative paths, canonicalize if possible or keep cleaned
         if let Ok(canonical) = dunce::canonicalize(&cleaned) {
             let canon_str = canonical.to_string_lossy();
             if !canon_str.starts_with(r"\\?\") {
@@ -124,7 +116,6 @@ pub fn validate_archive_name(name: &str) -> Result<(), ArchiveError> {
         return Err(ArchiveError::InvalidArchiveName("Name contains invalid characters (< > : \" / \\ | ? * or control characters)".into()));
     }
 
-    // Check reserved device stems
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let reserved = [
         "CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$",
@@ -133,7 +124,6 @@ pub fn validate_archive_name(name: &str) -> Result<(), ArchiveError> {
         return Err(ArchiveError::InvalidArchiveName(format!("'{}' is a reserved Windows device name", stem)));
     }
 
-    // Check COM1-COM9 and LPT1-LPT9 (including superscripts 1-3)
     if stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) {
         let last_char = stem.chars().nth(3).unwrap();
         if "123456789¹²³".contains(last_char) {
@@ -191,7 +181,6 @@ pub fn safe_delete_file(path: &Path, max_retries: u32, delay: Duration) -> std::
     }
 
     for attempt in 1..=max_retries {
-        // Clear read-only attribute if set
         if let Ok(meta) = std::fs::metadata(&norm) {
             let mut perm = meta.permissions();
             #[allow(clippy::permissions_set_readonly_false)]
@@ -221,7 +210,6 @@ pub fn safe_delete_dir_all(path: &Path, max_retries: u32, delay: Duration) -> st
     }
 
     for attempt in 1..=max_retries {
-        // Walk down and clear read-only attributes on all entries
         if let Ok(entries) = walkdir::WalkDir::new(&norm).into_iter().collect::<Result<Vec<_>, _>>() {
             for entry in entries {
                 if let Ok(meta) = entry.metadata() {

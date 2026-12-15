@@ -122,7 +122,7 @@ fn create_collision_safe_file(base_path: &Path) -> std::io::Result<(File, PathBu
     }
 }
 
-/// Extracts a `.zip`, `.osz`, or `.osk` archive using multi-threaded work-stealing parallel decompression.
+/// Extracts a `.zip`, `.osz`, or `.osk` archive.
 pub fn extract_archive(
     archive_path: &Path,
     options: &UnzipOptions,
@@ -164,7 +164,6 @@ pub fn extract_archive(
 
     std::fs::create_dir_all(&target_dir)?;
 
-    // Scan entries upfront
     let mut total_bytes = 0u64;
     let mut total_files = 0usize;
     let mut descriptors = Vec::with_capacity(zip.len());
@@ -178,7 +177,6 @@ pub fn extract_archive(
         let is_dir = entry.is_dir();
         let size = entry.size();
 
-        // Safe relative path (Zip Slip prevention)
         let enclosed_path = match entry.enclosed_name() {
             Some(p) => p.to_path_buf(),
             None => {
@@ -214,7 +212,6 @@ pub fn extract_archive(
         });
     }
 
-    // Pre-create all distinct directories upfront to prevent filesystem race conditions
     let mut distinct_dirs = HashSet::new();
     for desc in &descriptors {
         let dest = target_dir.join(&desc.enclosed_path);
@@ -240,7 +237,6 @@ pub fn extract_archive(
 
     reporter.send_immediate(OperationStage::Extracting, 0, 0, None);
 
-    // Sequential high-throughput streaming extraction (no random seek contention)
     let file_descriptors: Vec<_> = descriptors.into_iter().filter(|d| !d.is_dir).collect();
     let mut bytes_extracted = 0u64;
     let mut files_extracted = 0usize;
@@ -302,7 +298,6 @@ pub fn extract_archive(
 
     let mut warnings = Vec::new();
 
-    // Delete original archive if requested
     if options.delete_original {
         reporter.send_immediate(OperationStage::CleaningUp, final_bytes, final_files, None);
         if let Err(e) = safe_delete_file(&archive_path, 5, Duration::from_millis(150)) {

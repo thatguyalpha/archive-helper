@@ -378,7 +378,6 @@ pub async fn start_zip_batch(
         let completed_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let completed_count_clone = completed_count.clone();
 
-        // Stream progress events to UI
         let app_handle_progress = app_handle.clone();
         let progress_thread = std::thread::spawn(move || {
             while let Ok(progress) = progress_rx.recv() {
@@ -412,7 +411,6 @@ pub async fn start_zip_batch(
             }
         });
 
-        // Collect results
         let mut total_bytes = 0u64;
         let mut total_files = 0usize;
         let mut items_succeeded = 0usize;
@@ -565,7 +563,6 @@ pub async fn start_unzip_batch(
         let completed_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let completed_count_clone = completed_count.clone();
 
-        // Stream progress events to UI
         let app_handle_progress = app_handle.clone();
         let progress_thread = std::thread::spawn(move || {
             while let Ok(progress) = progress_rx.recv() {
@@ -599,7 +596,6 @@ pub async fn start_unzip_batch(
             }
         });
 
-        // Collect results
         let mut total_bytes = 0u64;
         let mut total_files = 0usize;
         let mut items_succeeded = 0usize;

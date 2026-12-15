@@ -79,12 +79,10 @@ fn main() {
                 },
             };
 
-            // Set window icon from default app icon resource
             if let Some(icon) = app.default_window_icon() {
                 let _ = window.set_icon(icon.clone());
             }
 
-            // Clean up any orphaned temporary files from crashed or aborted prior sessions
             std::thread::spawn(|| {
                 let cleaned = archive_helper_core::cleanup_orphaned_temp_files();
                 if !cleaned.is_empty() {
@@ -95,7 +93,6 @@ fn main() {
                 }
             });
 
-            // Apply saved Always on Top
             let always_on_top = app
                 .state::<AppState>()
                 .settings
@@ -106,7 +103,7 @@ fn main() {
                 let _ = window.set_always_on_top(true);
             }
 
-            // Windows 11/10 DWM Immersive Dark Mode & Caption Color (#161616)
+            // Windows 11/10 DWM dark mode and caption color (#161616)
             #[cfg(target_os = "windows")]
             {
                 if let Ok(hwnd) = window.hwnd() {
@@ -144,7 +141,6 @@ fn main() {
                 }
             }
 
-            // Route Windows Drag and Drop events to WebView with logical coordinates
             let window_clone = window.clone();
             let app_handle_close = app.handle().clone();
             window.on_window_event(move |event| {

@@ -26,7 +26,6 @@ body {
   position: relative;
 }
 
-/* Two Column Drop Layout */
 .cards-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -74,7 +73,6 @@ body {
   pointer-events: none;
 }
 
-/* Output Folder Target: 48x48, Radius 8px */
 .btn-folder {
   position: absolute;
   top: 12px;
@@ -122,7 +120,6 @@ body {
   margin-top: -2px;
 }
 
-/* Checkbox Styling */
 .checkbox-group {
   display: flex;
   flex-direction: column;
@@ -194,7 +191,6 @@ body {
   display: block;
 }
 
-/* Bottom Bar */
 .bottom-bar {
   display: flex;
   align-items: center;
@@ -209,7 +205,6 @@ body {
   gap: 10px;
 }
 
-/* Global Progress Ring (44x44) */
 .global-ring-container {
   width: 44px;
   height: 44px;
@@ -270,7 +265,6 @@ body {
   color: #C084FC;
 }
 
-/* Utility Buttons: 36x36, Radius 7px */
 .utility-group {
   display: flex;
   align-items: center;
@@ -303,7 +297,6 @@ body {
   border-color: #007ACC;
 }
 
-/* Unit Mode Toggle Split: MiB / GiB */
 .unit-split {
   width: 30px;
   height: 28px;
@@ -386,7 +379,6 @@ body {
   margin-left: -2px;
 }
 
-/* Floating Queue Popup Flyout */
 .popup-queue {
   position: absolute;
   bottom: 64px;
@@ -493,7 +485,6 @@ body {
   flex-shrink: 0;
 }
 
-/* Custom 5px Scrollbar */
 .queue-list::-webkit-scrollbar {
   width: 5px;
 }
@@ -560,7 +551,6 @@ body {
   font-family: inherit;
 }
 
-/* Modal Dialog */
 .modal-backdrop {
   position: fixed;
   top: 0;
