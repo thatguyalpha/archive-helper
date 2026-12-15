@@ -153,15 +153,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.version.outputs.version }}'
 
-          $cargoPath = 'crates/archive-helper-gui/Cargo.toml'
-          $cargo = Get-Content -Raw $cargoPath
-          $cargo = [regex]::Replace($cargo, '(?m)^version = "[^"]+"', "version = `"$version`"", 1)
-          Set-Content -NoNewline $cargoPath $cargo
+          $cargoPath = (Resolve-Path 'crates/archive-helper-gui/Cargo.toml').Path
+          $cargo = [System.IO.File]::ReadAllText($cargoPath)
+          $cargo = ([regex]'(?m)^version = "[^"]+"').Replace($cargo, "version = `"$version`"", 1)
+          [System.IO.File]::WriteAllText($cargoPath, $cargo)
 
-          $confPath = 'crates/archive-helper-gui/tauri.conf.json'
-          $conf = Get-Content -Raw $confPath | ConvertFrom-Json
+          $confPath = (Resolve-Path 'crates/archive-helper-gui/tauri.conf.json').Path
+          $conf = [System.IO.File]::ReadAllText($confPath) | ConvertFrom-Json
           $conf.version = $version
-          $conf | ConvertTo-Json -Depth 10 | Set-Content -NoNewline $confPath
+          $confJson = $conf | ConvertTo-Json -Depth 10
+          [System.IO.File]::WriteAllText($confPath, $confJson)
 
       - name: Build NSIS installer and release executable
         if: steps.decide.outputs.release == 'true'
@@ -182,7 +183,8 @@ jobs:
           $exePath = 'target/release/ArchiveHelper.exe'
           if (-not (Test-Path $exePath)) { throw "Missing $exePath" }
           $sha = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLower()
-          Set-Content -NoNewline 'target/release/ArchiveHelper.exe.sha256' "$sha  ArchiveHelper.exe"
+          $shaPath = Join-Path (Resolve-Path 'target/release').Path 'ArchiveHelper.exe.sha256'
+          [System.IO.File]::WriteAllText($shaPath, "$sha  ArchiveHelper.exe")
 
           $setupExe = Get-ChildItem 'target/release/bundle/nsis' -Filter '*-setup.exe' | Select-Object -First 1
           $setupSig = Get-ChildItem 'target/release/bundle/nsis' -Filter '*-setup.exe.sig' | Select-Object -First 1
@@ -190,7 +192,7 @@ jobs:
             throw 'Missing NSIS installer or signature artifact'
           }
 
-          $sigContent = (Get-Content -Raw $setupSig.FullName).Trim()
+          $sigContent = ([System.IO.File]::ReadAllText($setupSig.FullName)).Trim()
           $pubDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
           $downloadUrl = "https://github.com/$repo/releases/download/v$version/$($setupExe.Name)"
 
@@ -205,7 +207,8 @@ jobs:
               }
             }
           }
-          $manifest | ConvertTo-Json -Depth 5 | Set-Content -NoNewline 'target/release/latest.json'
+          $manifestPath = Join-Path (Resolve-Path 'target/release').Path 'latest.json'
+          [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5))
 
       - name: Create GitHub Release and attach artifacts
         if: steps.decide.outputs.release == 'true'
