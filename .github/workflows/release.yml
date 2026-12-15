@@ -163,19 +163,39 @@ jobs:
           $cargo = ([regex]'(?m)^version = "[^"]+"').Replace($cargo, "version = `"$version`"", 1)
           [System.IO.File]::WriteAllText($cargoPath, $cargo)
 
-          $confPath = (Resolve-Path 'crates/archive-helper-gui/tauri.conf.json').Path
-          $conf = [System.IO.File]::ReadAllText($confPath) | ConvertFrom-Json
-          $conf.version = $version
-          $confJson = $conf | ConvertTo-Json -Depth 10
-          [System.IO.File]::WriteAllText($confPath, $confJson)
-
       - name: Build NSIS installer and release executable
         if: steps.decide.outputs.release == 'true'
-        working-directory: crates/archive-helper-gui
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        run: cargo tauri build --bundles nsis --ci
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+
+          cargo build --release -p archive-helper-gui
+
+          $nsisDir = Join-Path (Resolve-Path 'target/release').Path 'bundle\nsis'
+          New-Item -ItemType Directory -Force -Path $nsisDir | Out-Null
+          $outExe = Join-Path $nsisDir "ArchiveHelper_${version}_x64-setup.exe"
+
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          if (-not $makensis) {
+            $makensisPath = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          } else {
+            $makensisPath = $makensis.Source
+          }
+          if (-not (Test-Path $makensisPath)) { throw "makensis.exe not found" }
+
+          & $makensisPath "/DVERSION=$version" "/DSRC_EXE=..\..\target\release\ArchiveHelper.exe" "/DOUT_FILE=$outExe" "/DICON_PATH=icons\icon.ico" 'crates/archive-helper-gui/installer.nsi'
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            cargo tauri signer sign $outExe
+            if ($LASTEXITCODE -ne 0) { throw "tauri signer sign failed with exit code $LASTEXITCODE" }
+          } else {
+            throw "TAURI_SIGNING_PRIVATE_KEY is missing"
+          }
 
       - name: Prepare updater manifest and portable checksum
         if: steps.decide.outputs.release == 'true'

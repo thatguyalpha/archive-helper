@@ -1,28 +1,27 @@
-use crate::state::{AppSettings, AppState};
 use archive_helper_core::batch::{BatchCoordinator, BatchTask, BatchTaskResult};
 use archive_helper_core::extract::UnzipOptions;
 use archive_helper_core::fs::validate_archive_name as core_validate_archive_name;
-use archive_helper_core::progress::{CancellationToken, OperationStage};
+use archive_helper_core::progress::{CancellationToken, OperationStage, ProgressUpdate};
 use archive_helper_core::scanner::{compute_selection_root, PreScanResult};
 use archive_helper_core::zip::ZipOptions;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State};
 
-#[derive(Debug, Clone, Serialize)]
+use crate::updater::UpdateStatePayload;
+
+#[derive(Debug, Clone)]
 pub struct QueueItemInit {
     pub id: String,
     pub name: String,
-    pub path: String,
     pub total_bytes: u64,
     pub total_files: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct BatchInitPayload {
     pub is_zip: bool,
     pub total_items: usize,
@@ -31,31 +30,26 @@ pub struct BatchInitPayload {
     pub items: Vec<QueueItemInit>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ItemCompletedPayload {
     pub id: String,
     pub success: bool,
     pub bytes: u64,
     pub files: usize,
-    pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ProgressPayload {
     pub id: String,
-    pub stage: String,
     pub bytes_processed: u64,
     pub total_bytes: u64,
     pub files_processed: usize,
     pub total_files: usize,
     pub current_item_name: Option<String>,
-    pub current_file_name: Option<String>,
-    pub bytes_per_sec: f64,
     pub item_index: usize,
-    pub total_items: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct CompletedPayload {
     pub success: bool,
     pub is_zip: bool,
@@ -64,6 +58,54 @@ pub struct CompletedPayload {
     pub items_completed: usize,
     pub total_items: usize,
     pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    OpInit(BatchInitPayload),
+    OpProgress(ProgressPayload),
+    ItemCompleted(ItemCompletedPayload),
+    OpCompleted(CompletedPayload),
+    UpdateState(UpdateStatePayload),
+    FolderPicked { is_zip: bool, path: Option<String> },
+    DragEnter { paths: Vec<String>, x: f32, y: f32 },
+    DragOver { x: f32, y: f32 },
+    DragLeave,
+    DragDrop { paths: Vec<String>, x: f32, y: f32 },
+}
+
+pub type EventSink = Arc<dyn Fn(AppEvent) + Send + Sync>;
+
+pub fn make_event_sink(tx: Sender<AppEvent>, hwnd_raw: isize, msg_id: u32) -> EventSink {
+    Arc::new(move |ev| {
+        let _ = tx.send(ev);
+        unsafe {
+            let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut _);
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(hwnd),
+                msg_id,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    })
+}
+
+pub fn get_default_zip_name(paths: &[String]) -> String {
+    let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    if let Some(root) = compute_selection_root(&path_bufs) {
+        if let Some(name) = root.file_name() {
+            let s = name.to_string_lossy().to_string();
+            if core_validate_archive_name(&s).is_ok() {
+                return s;
+            }
+        }
+    }
+    "Archive".to_string()
+}
+
+pub fn validate_archive_name(name: &str) -> bool {
+    core_validate_archive_name(name).is_ok()
 }
 
 fn quick_scan_zip(path: &Path) -> (u64, usize) {
@@ -148,43 +190,22 @@ enum ProgressPollError {
     Disconnected,
 }
 
-fn operation_stage_str(stage: OperationStage) -> &'static str {
-    match stage {
-        OperationStage::Scanning => "Scanning",
-        OperationStage::Archiving => "Archiving",
-        OperationStage::Extracting => "Extracting",
-        OperationStage::Finalizing => "Finalizing",
-        OperationStage::CleaningUp => "CleaningUp",
-        OperationStage::Completed => "Completed",
-        OperationStage::Failed => "Failed",
-        OperationStage::Cancelled => "Cancelled",
-    }
-}
-
-fn build_progress_payload(
-    progress: archive_helper_core::progress::ProgressUpdate,
-    item_index: usize,
-    total_items: usize,
-) -> ProgressPayload {
+fn build_progress_payload(progress: ProgressUpdate, item_index: usize) -> ProgressPayload {
+    let _ = OperationStage::Scanning;
     ProgressPayload {
         id: progress.operation_id,
-        stage: operation_stage_str(progress.stage).to_string(),
         bytes_processed: progress.bytes_processed,
         total_bytes: progress.total_bytes,
         files_processed: progress.files_processed,
         total_files: progress.total_files,
         current_item_name: Some(progress.item_name),
-        current_file_name: progress.current_file,
-        bytes_per_sec: progress.bytes_per_sec,
         item_index,
-        total_items,
     }
 }
 
 fn flush_pending_progress<F>(
-    pending: &mut HashMap<String, archive_helper_core::progress::ProgressUpdate>,
+    pending: &mut HashMap<String, ProgressUpdate>,
     completed_count: &AtomicUsize,
-    total_items: usize,
     emit_fn: &mut F,
 ) where
     F: FnMut(ProgressPayload),
@@ -194,20 +215,19 @@ fn flush_pending_progress<F>(
     }
     let item_index = completed_count.load(Ordering::Relaxed);
     for (_, progress) in pending.drain() {
-        emit_fn(build_progress_payload(progress, item_index, total_items));
+        emit_fn(build_progress_payload(progress, item_index));
     }
 }
 
 fn run_progress_forwarder<R, E>(
     mut recv_next: R,
     completed_count: &AtomicUsize,
-    total_items: usize,
     mut emit_fn: E,
 ) where
-    R: FnMut(Option<Duration>) -> Result<archive_helper_core::progress::ProgressUpdate, ProgressPollError>,
+    R: FnMut(Option<Duration>) -> Result<ProgressUpdate, ProgressPollError>,
     E: FnMut(ProgressPayload),
 {
-    let mut pending: HashMap<String, archive_helper_core::progress::ProgressUpdate> = HashMap::new();
+    let mut pending: HashMap<String, ProgressUpdate> = HashMap::new();
     let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
 
     loop {
@@ -216,7 +236,7 @@ fn run_progress_forwarder<R, E>(
                 Ok(update) => {
                     if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
                         let item_index = completed_count.load(Ordering::Relaxed);
-                        emit_fn(build_progress_payload(update, item_index, total_items));
+                        emit_fn(build_progress_payload(update, item_index));
                         last_emit = Instant::now();
                     } else {
                         pending.insert(update.operation_id.clone(), update);
@@ -230,7 +250,7 @@ fn run_progress_forwarder<R, E>(
         while !pending.is_empty() {
             let elapsed = last_emit.elapsed();
             if elapsed >= PROGRESS_EMIT_INTERVAL {
-                flush_pending_progress(&mut pending, completed_count, total_items, &mut emit_fn);
+                flush_pending_progress(&mut pending, completed_count, &mut emit_fn);
                 last_emit = Instant::now();
                 break;
             }
@@ -240,22 +260,21 @@ fn run_progress_forwarder<R, E>(
                     pending.insert(update.operation_id.clone(), update);
                 }
                 Err(ProgressPollError::Timeout) => {
-                    flush_pending_progress(&mut pending, completed_count, total_items, &mut emit_fn);
+                    flush_pending_progress(&mut pending, completed_count, &mut emit_fn);
                     last_emit = Instant::now();
                     break;
                 }
                 Err(ProgressPollError::Disconnected) => {
-                    flush_pending_progress(&mut pending, completed_count, total_items, &mut emit_fn);
+                    flush_pending_progress(&mut pending, completed_count, &mut emit_fn);
                     return;
                 }
             }
         }
     }
 
-    flush_pending_progress(&mut pending, completed_count, total_items, &mut emit_fn);
+    flush_pending_progress(&mut pending, completed_count, &mut emit_fn);
 }
 
-/// Natural alphanumeric comparison (e.g. "Pack 2" < "Pack 10", "682489" < "882538")
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut a_chars = a.chars().peekable();
     let mut b_chars = b.chars().peekable();
@@ -314,148 +333,10 @@ fn sort_paths_naturally(items: &mut [String]) {
     });
 }
 
-#[tauri::command]
-pub fn load_settings(state: State<'_, AppState>) -> AppSettings {
-    state.settings.lock().unwrap().clone()
-}
-
-#[tauri::command]
-pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) {
-    settings.save();
-    *state.settings.lock().unwrap() = settings;
-}
-
-#[tauri::command]
-pub async fn pick_folder() -> Option<String> {
-    tokio::task::spawn_blocking(|| {
-        rfd::FileDialog::new()
-            .set_title("Choose Destination Folder")
-            .pick_folder()
-            .map(|p| p.to_string_lossy().to_string())
-    })
-    .await
-    .unwrap_or(None)
-}
-
-#[tauri::command]
-pub fn get_default_zip_name(paths: Vec<String>) -> String {
-    let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    if let Some(root) = compute_selection_root(&path_bufs) {
-        if let Some(name) = root.file_name() {
-            let s = name.to_string_lossy().to_string();
-            if core_validate_archive_name(&s).is_ok() {
-                return s;
-            }
-        }
-    }
-    "Archive".to_string()
-}
-
-#[tauri::command]
-pub fn validate_archive_name(name: String) -> bool {
-    core_validate_archive_name(&name).is_ok()
-}
-
-#[tauri::command]
-pub fn cancel_operation(state: State<'_, AppState>) {
-    if let Some(token) = state.current_cancel_token.lock().unwrap().as_ref() {
-        token.cancel();
-    }
-}
-
-#[tauri::command]
-pub fn set_always_on_top(app: AppHandle, state: State<'_, AppState>, enabled: bool) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_always_on_top(enabled);
-        let mut settings = state.settings.lock().unwrap();
-        settings.always_on_top = enabled;
-        settings.save();
-    }
-}
-
-#[tauri::command]
-pub fn is_running_as_admin() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
-}
-
-#[tauri::command]
-pub fn restart_as_admin(_app: AppHandle) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        if let Ok(current_exe) = std::env::current_exe() {
-            let exe_wide: Vec<u16> = current_exe
-                .as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            let op_wide: Vec<u16> = std::ffi::OsStr::new("runas")
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            unsafe {
-                let res = windows::Win32::UI::Shell::ShellExecuteW(
-                    None,
-                    windows::core::PCWSTR(op_wide.as_ptr()),
-                    windows::core::PCWSTR(exe_wide.as_ptr()),
-                    None,
-                    None,
-                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-                );
-                if res.0 as usize > 32 {
-                    std::process::exit(0);
-                }
-            }
-        }
-    }
-}
-
-#[tauri::command]
-pub fn exit_app(app: AppHandle, state: State<'_, AppState>) {
-    if let Some(token) = state.current_cancel_token.lock().unwrap().as_ref() {
-        token.cancel();
-    }
-    app.exit(0);
-}
-
-#[tauri::command]
-pub async fn get_update_state(
-    state: State<'_, AppState>,
-) -> Result<crate::updater::UpdateStatePayload, String> {
-    Ok(state.updater.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn check_for_update(
-    app: AppHandle,
-) -> Result<crate::updater::UpdateStatePayload, String> {
-    crate::updater::check_for_update_inner(&app, false).await
-}
-
-#[tauri::command]
-pub async fn download_update(
-    app: AppHandle,
-) -> Result<crate::updater::UpdateStatePayload, String> {
-    crate::updater::download_update_inner(&app).await
-}
-
-#[tauri::command]
-pub async fn install_update(app: AppHandle) -> Result<(), String> {
-    crate::updater::install_update_inner(&app).await
-}
-
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn start_zip_batch(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub fn start_zip_batch(
+    sink: EventSink,
+    cancel_token: Arc<CancellationToken>,
     items: Vec<String>,
     destination: Option<String>,
     delete_original: bool,
@@ -463,18 +344,13 @@ pub async fn start_zip_batch(
     predict_ext: bool,
     keep_mtime: bool,
     single_zip_name: Option<String>,
-) -> Result<(), String> {
+) {
     if items.is_empty() {
-        return Ok(());
+        return;
     }
 
-    let cancel_token = std::sync::Arc::new(CancellationToken::new());
-    *state.current_cancel_token.lock().unwrap() = Some(cancel_token.clone());
-
-    let app_handle = app.clone();
     let dest_dir = destination.map(PathBuf::from);
-
-    tokio::task::spawn_blocking(move || {
+    std::thread::spawn(move || {
         let mut items = items;
         sort_paths_naturally(&mut items);
 
@@ -502,7 +378,6 @@ pub async fn start_zip_batch(
                 let init = vec![QueueItemInit {
                     id: "single".to_string(),
                     name: format!("{}.zip", custom_name),
-                    path: custom_name.clone(),
                     total_bytes: total_b,
                     total_files: total_f,
                 }];
@@ -530,7 +405,6 @@ pub async fn start_zip_batch(
                         QueueItemInit {
                             id: format!("item_{}", i),
                             name,
-                            path: p.clone(),
                             total_bytes: *b,
                             total_files: *f,
                         }
@@ -576,16 +450,13 @@ pub async fn start_zip_batch(
             grand_total_files += it.total_files;
         }
 
-        let _ = app_handle.emit(
-            "op-init",
-            BatchInitPayload {
-                is_zip: true,
-                total_items: init_items.len(),
-                grand_total_bytes,
-                grand_total_files,
-                items: init_items,
-            },
-        );
+        sink(AppEvent::OpInit(BatchInitPayload {
+            is_zip: true,
+            total_items: init_items.len(),
+            grand_total_bytes,
+            grand_total_files,
+            items: init_items,
+        }));
 
         let total_items = tasks.len();
         let coordinator = BatchCoordinator::new(batch_workers);
@@ -594,8 +465,8 @@ pub async fn start_zip_batch(
 
         let completed_count = Arc::new(AtomicUsize::new(0));
         let completed_count_clone = completed_count.clone();
+        let sink_progress = sink.clone();
 
-        let app_handle_progress = app_handle.clone();
         let progress_thread = std::thread::spawn(move || {
             run_progress_forwarder(
                 |timeout| match timeout {
@@ -607,10 +478,7 @@ pub async fn start_zip_batch(
                     None => progress_rx.recv().map_err(|_| ProgressPollError::Disconnected),
                 },
                 &completed_count_clone,
-                total_items,
-                |payload| {
-                    let _ = app_handle_progress.emit("op-progress", payload);
-                },
+                |payload| sink_progress(AppEvent::OpProgress(payload)),
             );
         });
 
@@ -625,33 +493,25 @@ pub async fn start_zip_batch(
                     total_bytes += res.bytes_written;
                     total_files += res.files_archived;
                     items_succeeded += 1;
-                    completed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _ = app_handle.emit(
-                        "item-completed",
-                        ItemCompletedPayload {
-                            id,
-                            success: true,
-                            bytes: res.bytes_written,
-                            files: res.files_archived,
-                            error: None,
-                        },
-                    );
+                    completed_count.fetch_add(1, Ordering::Relaxed);
+                    sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                        id,
+                        success: true,
+                        bytes: res.bytes_written,
+                        files: res.files_archived,
+                    }));
                 }
                 BatchTaskResult::Zip(Err(e)) => {
                     if first_error.is_none() {
                         first_error = Some(e.to_string());
                     }
-                    completed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _ = app_handle.emit(
-                        "item-completed",
-                        ItemCompletedPayload {
-                            id,
-                            success: false,
-                            bytes: 0,
-                            files: 0,
-                            error: Some(e.to_string()),
-                        },
-                    );
+                    completed_count.fetch_add(1, Ordering::Relaxed);
+                    sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                        id,
+                        success: false,
+                        bytes: 0,
+                        files: 0,
+                    }));
                 }
                 _ => {}
             }
@@ -670,46 +530,35 @@ pub async fn start_zip_batch(
             }
         });
 
-        let _ = app_handle.emit(
-            "op-completed",
-            CompletedPayload {
-                success,
-                is_zip: true,
-                total_bytes,
-                total_files,
-                items_completed: items_succeeded,
-                total_items,
-                error_message,
-            },
-        );
+        sink(AppEvent::OpCompleted(CompletedPayload {
+            success,
+            is_zip: true,
+            total_bytes,
+            total_files,
+            items_completed: items_succeeded,
+            total_items,
+            error_message,
+        }));
     });
-
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn start_unzip_batch(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub fn start_unzip_batch(
+    sink: EventSink,
+    cancel_token: Arc<CancellationToken>,
     items: Vec<String>,
     destination: Option<String>,
     delete_original: bool,
     fast: bool,
     keep_top_dir: bool,
     keep_mtime: bool,
-) -> Result<(), String> {
+) {
     if items.is_empty() {
-        return Ok(());
+        return;
     }
 
-    let cancel_token = std::sync::Arc::new(CancellationToken::new());
-    *state.current_cancel_token.lock().unwrap() = Some(cancel_token.clone());
-
-    let app_handle = app.clone();
     let dest_dir = destination.map(PathBuf::from);
-
-    tokio::task::spawn_blocking(move || {
+    std::thread::spawn(move || {
         let mut items = items;
         sort_paths_naturally(&mut items);
 
@@ -739,7 +588,6 @@ pub async fn start_unzip_batch(
                 QueueItemInit {
                     id: format!("item_{}", i),
                     name,
-                    path: p.clone(),
                     total_bytes: b,
                     total_files: f,
                 }
@@ -753,16 +601,13 @@ pub async fn start_unzip_batch(
             grand_total_files += it.total_files;
         }
 
-        let _ = app_handle.emit(
-            "op-init",
-            BatchInitPayload {
-                is_zip: false,
-                total_items: init_items.len(),
-                grand_total_bytes,
-                grand_total_files,
-                items: init_items,
-            },
-        );
+        sink(AppEvent::OpInit(BatchInitPayload {
+            is_zip: false,
+            total_items: init_items.len(),
+            grand_total_bytes,
+            grand_total_files,
+            items: init_items,
+        }));
 
         let mut weighted: Vec<(u64, BatchTask)> = items
             .into_iter()
@@ -791,8 +636,8 @@ pub async fn start_unzip_batch(
 
         let completed_count = Arc::new(AtomicUsize::new(0));
         let completed_count_clone = completed_count.clone();
+        let sink_progress = sink.clone();
 
-        let app_handle_progress = app_handle.clone();
         let progress_thread = std::thread::spawn(move || {
             run_progress_forwarder(
                 |timeout| match timeout {
@@ -804,10 +649,7 @@ pub async fn start_unzip_batch(
                     None => progress_rx.recv().map_err(|_| ProgressPollError::Disconnected),
                 },
                 &completed_count_clone,
-                total_items,
-                |payload| {
-                    let _ = app_handle_progress.emit("op-progress", payload);
-                },
+                |payload| sink_progress(AppEvent::OpProgress(payload)),
             );
         });
 
@@ -822,33 +664,25 @@ pub async fn start_unzip_batch(
                     total_bytes += res.bytes_extracted;
                     total_files += res.files_extracted;
                     items_succeeded += 1;
-                    completed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _ = app_handle.emit(
-                        "item-completed",
-                        ItemCompletedPayload {
-                            id,
-                            success: true,
-                            bytes: res.bytes_extracted,
-                            files: res.files_extracted,
-                            error: None,
-                        },
-                    );
+                    completed_count.fetch_add(1, Ordering::Relaxed);
+                    sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                        id,
+                        success: true,
+                        bytes: res.bytes_extracted,
+                        files: res.files_extracted,
+                    }));
                 }
                 BatchTaskResult::Unzip(Err(e)) => {
                     if first_error.is_none() {
                         first_error = Some(e.to_string());
                     }
-                    completed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _ = app_handle.emit(
-                        "item-completed",
-                        ItemCompletedPayload {
-                            id,
-                            success: false,
-                            bytes: 0,
-                            files: 0,
-                            error: Some(e.to_string()),
-                        },
-                    );
+                    completed_count.fetch_add(1, Ordering::Relaxed);
+                    sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                        id,
+                        success: false,
+                        bytes: 0,
+                        files: 0,
+                    }));
                 }
                 _ => {}
             }
@@ -867,27 +701,21 @@ pub async fn start_unzip_batch(
             }
         });
 
-        let _ = app_handle.emit(
-            "op-completed",
-            CompletedPayload {
-                success,
-                is_zip: false,
-                total_bytes,
-                total_files,
-                items_completed: items_succeeded,
-                total_items,
-                error_message,
-            },
-        );
+        sink(AppEvent::OpCompleted(CompletedPayload {
+            success,
+            is_zip: false,
+            total_bytes,
+            total_files,
+            items_completed: items_succeeded,
+            total_items,
+            error_message,
+        }));
     });
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use archive_helper_core::progress::ProgressUpdate;
     use std::sync::mpsc;
 
     #[test]
@@ -942,8 +770,6 @@ mod tests {
             bytes_per_sec: 1234.0,
         };
 
-        // First update emits immediately; subsequent rapid updates for same id coalesce
-        // and must flush when the channel disconnects.
         tx.send(make_update("item_0", 100, 1)).unwrap();
         tx.send(make_update("item_0", 200, 2)).unwrap();
         tx.send(make_update("item_0", 500, 5)).unwrap();
@@ -962,7 +788,6 @@ mod tests {
                 None => rx.recv().map_err(|_| ProgressPollError::Disconnected),
             },
             &completed,
-            4,
             |payload| emitted.push(payload),
         );
 
@@ -973,7 +798,6 @@ mod tests {
         assert_eq!(item0_updates.last().unwrap().bytes_processed, 500);
         assert_eq!(item0_updates.last().unwrap().files_processed, 5);
         assert_eq!(item0_updates.last().unwrap().item_index, 1);
-        assert_eq!(item0_updates.last().unwrap().total_items, 4);
 
         assert!(!item1_updates.is_empty());
         assert_eq!(item1_updates.last().unwrap().bytes_processed, 700);

@@ -1,12 +1,13 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
+
+use crate::batch::{AppEvent, EventSink};
 
 const LATEST_JSON_URL: &str =
     "https://github.com/thatguyalpha/archive-helper/releases/latest/download/latest.json";
@@ -16,15 +17,13 @@ const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMode {
     Installed,
     Portable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateStatus {
     Idle,
     Checking,
@@ -34,24 +33,31 @@ pub enum UpdateStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct UpdateStatePayload {
     pub mode: InstallMode,
     pub status: UpdateStatus,
-    pub current_version: String,
     pub available_version: Option<String>,
     pub download_percent: Option<u8>,
     pub error_message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+struct RemotePlatform {
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct RemoteManifest {
     version: String,
+    #[serde(default)]
+    platforms: HashMap<String, RemotePlatform>,
 }
 
 pub struct UpdaterManager {
-    inner: Mutex<UpdaterInner>,
+    runtime: tokio::runtime::Runtime,
+    inner: Arc<Mutex<UpdaterInner>>,
+    sink: EventSink,
 }
 
 struct UpdaterInner {
@@ -61,33 +67,71 @@ struct UpdaterInner {
     available_version: Option<String>,
     download_percent: Option<u8>,
     error_message: Option<String>,
-    installed_update: Option<Update>,
-    installed_bytes: Option<Vec<u8>>,
+    installed_url: Option<String>,
+    installed_staged_path: Option<PathBuf>,
     portable_version_tag: Option<String>,
     portable_staged_path: Option<PathBuf>,
 }
 
 impl UpdaterManager {
-    pub fn new() -> Self {
+    pub fn new(sink: EventSink) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("Failed to create tokio runtime");
+
         let mode = detect_install_mode();
-        Self {
-            inner: Mutex::new(UpdaterInner {
-                mode,
-                status: UpdateStatus::Idle,
-                current_version: env!("CARGO_PKG_VERSION").to_string(),
-                available_version: None,
-                download_percent: None,
-                error_message: None,
-                installed_update: None,
-                installed_bytes: None,
-                portable_version_tag: None,
-                portable_staged_path: None,
-            }),
-        }
+        let inner = Arc::new(Mutex::new(UpdaterInner {
+            mode,
+            status: UpdateStatus::Idle,
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            available_version: None,
+            download_percent: None,
+            error_message: None,
+            installed_url: None,
+            installed_staged_path: None,
+            portable_version_tag: None,
+            portable_staged_path: None,
+        }));
+
+        let mgr = Self {
+            runtime,
+            inner,
+            sink,
+        };
+        mgr.start_background_poller();
+        mgr
     }
 
-    pub async fn snapshot(&self) -> UpdateStatePayload {
-        self.inner.lock().await.to_payload()
+    fn start_background_poller(&self) {
+        let inner = self.inner.clone();
+        let sink = self.sink.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(STARTUP_CHECK_DELAY).await;
+            loop {
+                let _ = check_for_update_inner(&inner, &sink, true).await;
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        });
+    }
+
+    pub fn trigger_download(&self) {
+        let inner = self.inner.clone();
+        let sink = self.sink.clone();
+        self.runtime.spawn(async move {
+            let _ = download_update_inner(&inner, &sink).await;
+        });
+    }
+
+    pub fn trigger_install(&self, exit_fn: impl FnOnce() + Send + 'static) {
+        let inner = self.inner.clone();
+        let sink = self.sink.clone();
+        self.runtime.spawn(async move {
+            if install_update_inner(&inner, &sink).await.is_ok() {
+                exit_fn();
+            }
+        });
     }
 }
 
@@ -96,7 +140,6 @@ impl UpdaterInner {
         UpdateStatePayload {
             mode: self.mode,
             status: self.status,
-            current_version: self.current_version.clone(),
             available_version: self.available_version.clone(),
             download_percent: self.download_percent,
             error_message: self.error_message.clone(),
@@ -176,10 +219,6 @@ fn format_sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn emit_state(app: &AppHandle, payload: &UpdateStatePayload) {
-    let _ = app.emit("update-state", payload);
-}
-
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(concat!("ArchiveHelper/", env!("CARGO_PKG_VERSION")))
@@ -188,96 +227,8 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Failed to create HTTP client: {e}"))
 }
 
-pub fn start_background_poller(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(STARTUP_CHECK_DELAY).await;
-        loop {
-            let _ = check_for_update_inner(&app, true).await;
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    });
-}
-
-pub async fn check_for_update_inner(
-    app: &AppHandle,
-    quiet: bool,
-) -> Result<UpdateStatePayload, String> {
-    let manager = app.state::<crate::state::AppState>().updater.clone();
-
-    let mode = {
-        let mut guard = manager.inner.lock().await;
-        if matches!(
-            guard.status,
-            UpdateStatus::Checking | UpdateStatus::Downloading | UpdateStatus::Downloaded
-        ) {
-            return Ok(guard.to_payload());
-        }
-        guard.status = UpdateStatus::Checking;
-        guard.error_message = None;
-        let payload = guard.to_payload();
-        emit_state(app, &payload);
-        guard.mode
-    };
-
-    let check_result: Result<Option<FoundUpdate>, String> = match mode {
-        InstallMode::Installed => check_installed(app).await,
-        InstallMode::Portable => check_portable().await,
-    };
-
-    let mut guard = manager.inner.lock().await;
-    match check_result {
-        Ok(Some(found)) => {
-            guard.status = UpdateStatus::Available;
-            guard.available_version = Some(found.version.clone());
-            guard.download_percent = None;
-            guard.error_message = None;
-            match found.kind {
-                FoundKind::Installed(update) => {
-                    guard.installed_update = Some(update);
-                    guard.installed_bytes = None;
-                }
-                FoundKind::Portable { version_tag } => {
-                    guard.portable_version_tag = Some(version_tag);
-                    guard.portable_staged_path = None;
-                }
-            }
-            let payload = guard.to_payload();
-            emit_state(app, &payload);
-            Ok(payload)
-        }
-        Ok(None) => {
-            guard.status = UpdateStatus::Idle;
-            guard.available_version = None;
-            guard.download_percent = None;
-            guard.error_message = None;
-            guard.installed_update = None;
-            guard.installed_bytes = None;
-            guard.portable_version_tag = None;
-            guard.portable_staged_path = None;
-            let payload = guard.to_payload();
-            emit_state(app, &payload);
-            Ok(payload)
-        }
-        Err(err) => {
-            guard.status = if quiet {
-                UpdateStatus::Idle
-            } else {
-                UpdateStatus::Error
-            };
-            guard.error_message = if quiet { None } else { Some(err.clone()) };
-            let payload = guard.to_payload();
-            emit_state(app, &payload);
-            if quiet {
-                Ok(payload)
-            } else {
-                Err(err)
-            }
-        }
-    }
-}
-
 enum FoundKind {
-    Installed(Update),
+    Installed { url: String },
     Portable { version_tag: String },
 }
 
@@ -286,21 +237,73 @@ struct FoundUpdate {
     kind: FoundKind,
 }
 
-async fn check_installed(app: &AppHandle) -> Result<Option<FoundUpdate>, String> {
-    let updater = app
-        .updater()
-        .map_err(|e| format!("Failed to initialize updater: {e}"))?;
-    match updater.check().await {
-        Ok(Some(update)) => Ok(Some(FoundUpdate {
-            version: update.version.clone(),
-            kind: FoundKind::Installed(update),
-        })),
-        Ok(None) => Ok(None),
-        Err(e) => Err(format!("Update check failed: {e}")),
+async fn check_for_update_inner(
+    inner: &Arc<Mutex<UpdaterInner>>,
+    sink: &EventSink,
+    quiet: bool,
+) -> Result<(), String> {
+    let (mode, current_version) = {
+        let mut guard = inner.lock().await;
+        if matches!(
+            guard.status,
+            UpdateStatus::Checking | UpdateStatus::Downloading | UpdateStatus::Downloaded
+        ) {
+            return Ok(());
+        }
+        guard.status = UpdateStatus::Checking;
+        guard.error_message = None;
+        sink(AppEvent::UpdateState(guard.to_payload()));
+        (guard.mode, guard.current_version.clone())
+    };
+
+    let check_result = check_manifest(mode, &current_version).await;
+
+    let mut guard = inner.lock().await;
+    match check_result {
+        Ok(Some(found)) => {
+            guard.status = UpdateStatus::Available;
+            guard.available_version = Some(found.version);
+            guard.download_percent = None;
+            guard.error_message = None;
+            match found.kind {
+                FoundKind::Installed { url } => {
+                    guard.installed_url = Some(url);
+                    guard.installed_staged_path = None;
+                }
+                FoundKind::Portable { version_tag } => {
+                    guard.portable_version_tag = Some(version_tag);
+                    guard.portable_staged_path = None;
+                }
+            }
+            sink(AppEvent::UpdateState(guard.to_payload()));
+            Ok(())
+        }
+        Ok(None) => {
+            guard.status = UpdateStatus::Idle;
+            guard.available_version = None;
+            guard.download_percent = None;
+            guard.error_message = None;
+            sink(AppEvent::UpdateState(guard.to_payload()));
+            Ok(())
+        }
+        Err(err) => {
+            guard.status = if quiet {
+                UpdateStatus::Idle
+            } else {
+                UpdateStatus::Error
+            };
+            guard.error_message = if quiet { None } else { Some(err.clone()) };
+            sink(AppEvent::UpdateState(guard.to_payload()));
+            if quiet {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
-async fn check_portable() -> Result<Option<FoundUpdate>, String> {
+async fn check_manifest(mode: InstallMode, current_version: &str) -> Result<Option<FoundUpdate>, String> {
     let client = http_client()?;
     let resp = client
         .get(LATEST_JSON_URL)
@@ -316,39 +319,51 @@ async fn check_portable() -> Result<Option<FoundUpdate>, String> {
         .map_err(|e| format!("Failed to read update manifest: {e}"))?;
     let manifest: RemoteManifest =
         serde_json::from_str(&body).map_err(|e| format!("Invalid update manifest: {e}"))?;
-    match is_newer_version(env!("CARGO_PKG_VERSION"), &manifest.version)? {
-        Some(ver) => Ok(Some(FoundUpdate {
-            version: ver.clone(),
-            kind: FoundKind::Portable {
-                version_tag: format!("v{ver}"),
-            },
-        })),
+    match is_newer_version(current_version, &manifest.version)? {
+        Some(ver) => match mode {
+            InstallMode::Installed => {
+                let platform = manifest
+                    .platforms
+                    .get("windows-x86_64")
+                    .ok_or_else(|| "Missing windows-x86_64 installer URL".to_string())?;
+                Ok(Some(FoundUpdate {
+                    version: ver,
+                    kind: FoundKind::Installed {
+                        url: platform.url.clone(),
+                    },
+                }))
+            }
+            InstallMode::Portable => Ok(Some(FoundUpdate {
+                version: ver.clone(),
+                kind: FoundKind::Portable {
+                    version_tag: format!("v{ver}"),
+                },
+            })),
+        },
         None => Ok(None),
     }
 }
 
-pub async fn download_update_inner(app: &AppHandle) -> Result<UpdateStatePayload, String> {
-    let manager = app.state::<crate::state::AppState>().updater.clone();
-
+async fn download_update_inner(
+    inner: &Arc<Mutex<UpdaterInner>>,
+    sink: &EventSink,
+) -> Result<(), String> {
     enum DownloadTarget {
-        Installed(Update),
+        Installed { url: String },
         Portable { version_tag: String },
     }
 
     let target = {
-        let mut guard = manager.inner.lock().await;
-        if guard.status == UpdateStatus::Downloaded {
-            return Ok(guard.to_payload());
-        }
-        if guard.status == UpdateStatus::Downloading {
-            return Ok(guard.to_payload());
+        let mut guard = inner.lock().await;
+        if matches!(guard.status, UpdateStatus::Downloaded | UpdateStatus::Downloading) {
+            return Ok(());
         }
         let target = match guard.mode {
             InstallMode::Installed => {
-                let Some(update) = guard.installed_update.clone() else {
+                let Some(url) = guard.installed_url.clone() else {
                     return Err("No update available to download".to_string());
                 };
-                DownloadTarget::Installed(update)
+                DownloadTarget::Installed { url }
             }
             InstallMode::Portable => {
                 let Some(version_tag) = guard.portable_version_tag.clone() else {
@@ -360,80 +375,51 @@ pub async fn download_update_inner(app: &AppHandle) -> Result<UpdateStatePayload
         guard.status = UpdateStatus::Downloading;
         guard.download_percent = Some(0);
         guard.error_message = None;
-        let payload = guard.to_payload();
-        emit_state(app, &payload);
+        sink(AppEvent::UpdateState(guard.to_payload()));
         target
     };
 
     match target {
-        DownloadTarget::Installed(update) => {
-            let mut downloaded: u64 = 0;
-            let mut last_pct: u8 = 0;
-            let app_clone = app.clone();
-            let manager_clone = manager.clone();
-
-            let res = update
-                .download(
-                    |chunk_len, content_len| {
-                        downloaded += chunk_len as u64;
-                        if let Some(total) = content_len.filter(|&t| t > 0) {
-                            let pct = ((downloaded.saturating_mul(100)) / total).min(100) as u8;
-                            if pct != last_pct {
-                                last_pct = pct;
-                                if let Ok(mut guard) = manager_clone.inner.try_lock() {
-                                    guard.download_percent = Some(pct);
-                                    let payload = guard.to_payload();
-                                    emit_state(&app_clone, &payload);
-                                }
-                            }
-                        }
-                    },
-                    || {},
-                )
-                .await;
-
-            let mut guard = manager.inner.lock().await;
+        DownloadTarget::Installed { url } => {
+            let res = download_installer(inner, sink, &url).await;
+            let mut guard = inner.lock().await;
             match res {
-                Ok(bytes) => {
-                    guard.installed_bytes = Some(bytes);
+                Ok(path) => {
+                    guard.installed_staged_path = Some(path);
                     guard.status = UpdateStatus::Downloaded;
                     guard.download_percent = Some(100);
                     guard.error_message = None;
-                    let payload = guard.to_payload();
-                    emit_state(app, &payload);
-                    Ok(payload)
+                    sink(AppEvent::UpdateState(guard.to_payload()));
+                    Ok(())
                 }
-                Err(e) => {
-                    let msg = format!("Download failed: {e}");
+                Err(msg) => {
+                    guard.installed_staged_path = None;
                     guard.status = UpdateStatus::Available;
                     guard.download_percent = None;
                     guard.error_message = Some(msg.clone());
-                    let payload = guard.to_payload();
-                    emit_state(app, &payload);
+                    sink(AppEvent::UpdateState(guard.to_payload()));
                     Err(msg)
                 }
             }
         }
         DownloadTarget::Portable { version_tag } => {
-            let res = download_portable_exe(app, &manager, &version_tag).await;
-            let mut guard = manager.inner.lock().await;
+            let res = download_portable_exe(inner, sink, &version_tag).await;
+            let mut guard = inner.lock().await;
             match res {
                 Ok(staged_path) => {
                     guard.portable_staged_path = Some(staged_path);
                     guard.status = UpdateStatus::Downloaded;
                     guard.download_percent = Some(100);
                     guard.error_message = None;
-                    let payload = guard.to_payload();
-                    emit_state(app, &payload);
-                    Ok(payload)
+                    sink(AppEvent::UpdateState(guard.to_payload()));
+                    Ok(())
                 }
                 Err(msg) => {
                     guard.portable_staged_path = None;
                     guard.status = UpdateStatus::Available;
                     guard.download_percent = None;
                     guard.error_message = Some(msg.clone());
-                    let payload = guard.to_payload();
-                    emit_state(app, &payload);
+                    sink(AppEvent::UpdateState(guard.to_payload()));
                     Err(msg)
                 }
             }
@@ -441,9 +427,55 @@ pub async fn download_update_inner(app: &AppHandle) -> Result<UpdateStatePayload
     }
 }
 
+async fn download_installer(
+    inner: &Arc<Mutex<UpdaterInner>>,
+    sink: &EventSink,
+    url: &str,
+) -> Result<PathBuf, String> {
+    let dest = std::env::temp_dir().join("ArchiveHelper-update-setup.exe");
+    let client = http_client()?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download returned HTTP {}", resp.status()));
+    }
+
+    let total_len = resp.content_length().filter(|&n| n > 0);
+    let _ = std::fs::remove_file(&dest);
+    let mut file =
+        std::fs::File::create(&dest).map_err(|e| format!("Failed creating installer: {e}"))?;
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u8 = 0;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Download interrupted: {e}"))?
+    {
+        file.write_all(&chunk)
+            .map_err(|e| format!("Failed writing installer: {e}"))?;
+        downloaded += chunk.len() as u64;
+        if let Some(total) = total_len {
+            let pct = ((downloaded.saturating_mul(100)) / total).min(100) as u8;
+            if pct != last_pct {
+                last_pct = pct;
+                let mut guard = inner.lock().await;
+                guard.download_percent = Some(pct);
+                sink(AppEvent::UpdateState(guard.to_payload()));
+            }
+        }
+    }
+    file.flush()
+        .map_err(|e| format!("Failed flushing installer: {e}"))?;
+    Ok(dest)
+}
+
 async fn download_portable_exe(
-    app: &AppHandle,
-    manager: &Arc<UpdaterManager>,
+    inner: &Arc<Mutex<UpdaterInner>>,
+    sink: &EventSink,
     version_tag: &str,
 ) -> Result<PathBuf, String> {
     let exe_path =
@@ -503,10 +535,9 @@ async fn download_portable_exe(
                 let pct = ((downloaded.saturating_mul(100)) / total).min(100) as u8;
                 if pct != last_pct {
                     last_pct = pct;
-                    let mut guard = manager.inner.lock().await;
+                    let mut guard = inner.lock().await;
                     guard.download_percent = Some(pct);
-                    let payload = guard.to_payload();
-                    emit_state(app, &payload);
+                    sink(AppEvent::UpdateState(guard.to_payload()));
                 }
             }
         }
@@ -534,28 +565,26 @@ async fn download_portable_exe(
     Ok(new_path)
 }
 
-pub async fn install_update_inner(app: &AppHandle) -> Result<(), String> {
-    let manager = app.state::<crate::state::AppState>().updater.clone();
-    let mut guard = manager.inner.lock().await;
+async fn install_update_inner(
+    inner: &Arc<Mutex<UpdaterInner>>,
+    sink: &EventSink,
+) -> Result<(), String> {
+    let guard = inner.lock().await;
     if guard.status != UpdateStatus::Downloaded {
         return Err("No downloaded update is ready to install".to_string());
     }
 
     match guard.mode {
         InstallMode::Installed => {
-            let Some(update) = guard.installed_update.take() else {
-                return Err("Missing update handle".to_string());
+            let Some(path) = guard.installed_staged_path.clone() else {
+                return Err("Missing downloaded installer".to_string());
             };
-            let Some(bytes) = guard.installed_bytes.take() else {
-                guard.installed_update = Some(update);
-                return Err("Missing downloaded installer bytes".to_string());
-            };
-            if let Err(e) = update.install(bytes) {
+            drop(guard);
+            if let Err(e) = std::process::Command::new(&path).arg("/S").spawn() {
                 let msg = format!("Install failed: {e}");
-                guard.installed_update = Some(update);
-                guard.error_message = Some(msg.clone());
-                let payload = guard.to_payload();
-                emit_state(app, &payload);
+                let mut g = inner.lock().await;
+                g.error_message = Some(msg.clone());
+                sink(AppEvent::UpdateState(g.to_payload()));
                 return Err(msg);
             }
             Ok(())
@@ -565,12 +594,12 @@ pub async fn install_update_inner(app: &AppHandle) -> Result<(), String> {
                 return Err("Missing staged portable executable".to_string());
             };
             drop(guard);
-            replace_and_relaunch_portable(app, &staged_path)
+            replace_and_relaunch_portable(&staged_path)
         }
     }
 }
 
-fn replace_and_relaunch_portable(app: &AppHandle, staged_path: &Path) -> Result<(), String> {
+fn replace_and_relaunch_portable(staged_path: &Path) -> Result<(), String> {
     if !staged_path.exists() {
         return Err("Staged executable no longer exists".to_string());
     }
@@ -597,7 +626,6 @@ fn replace_and_relaunch_portable(app: &AppHandle, staged_path: &Path) -> Result<
         return Err(format!("Failed to launch updated executable: {e}"));
     }
 
-    app.exit(0);
     Ok(())
 }
 
