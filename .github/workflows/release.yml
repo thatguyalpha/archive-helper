@@ -36,6 +36,11 @@ jobs:
     if: github.actor == github.repository_owner
     runs-on: windows-latest
     steps:
+      - name: Disable Windows Defender real-time monitoring
+        if: github.actor == github.repository_owner
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -140,11 +145,11 @@ jobs:
         if: steps.decide.outputs.release == 'true'
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup Node.js
+      - name: Install Tauri CLI
         if: steps.decide.outputs.release == 'true'
-        uses: actions/setup-node@v4
+        uses: taiki-e/install-action@v2
         with:
-          node-version: '22'
+          tool: tauri-cli
 
       - name: Stamp release version
         if: steps.decide.outputs.release == 'true'
@@ -170,7 +175,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        run: npx --yes @tauri-apps/cli@2 build --bundles nsis --ci
+        run: cargo tauri build --bundles nsis --ci
 
       - name: Prepare updater manifest and portable checksum
         if: steps.decide.outputs.release == 'true'
