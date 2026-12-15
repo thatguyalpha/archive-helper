@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+crc32fast = "1.5"
 crossbeam-channel = "0.5.17"
 dunce = "1.0.5"
 fastrand = "2.5.0"

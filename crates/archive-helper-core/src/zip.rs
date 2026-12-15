@@ -25,6 +25,9 @@ pub struct ZipOptions {
     pub destination_dir: Option<PathBuf>,
     /// Stream read/write buffer capacity in bytes (default: 1 MiB).
     pub buffer_size: usize,
+    /// Number of worker threads for parallel read/hashing (None = auto-detect).
+    #[serde(default)]
+    pub max_threads: Option<usize>,
 }
 
 impl Default for ZipOptions {
@@ -35,6 +38,7 @@ impl Default for ZipOptions {
             keep_mtime: true,
             destination_dir: None,
             buffer_size: 1024 * 1024, // 1 MiB
+            max_threads: None,
         }
     }
 }

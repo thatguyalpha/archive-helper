@@ -292,6 +292,7 @@ pub async fn start_zip_batch(
             keep_mtime,
             destination_dir: dest_dir,
             buffer_size: if fast { 2 * 1024 * 1024 } else { 1024 * 1024 },
+            max_threads: if fast { None } else { Some(1) },
         };
 
         let init_items: Vec<QueueItemInit> = if let Some(ref custom_name) = single_zip_name {
