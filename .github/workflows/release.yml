@@ -180,11 +180,11 @@ jobs:
           $outExe = Join-Path $nsisDir "ArchiveHelper_${version}_x64-setup.exe"
 
           $makensis = Get-Command makensis -ErrorAction SilentlyContinue
-          if (-not $makensis) {
-            $makensisPath = 'C:\Program Files (x86)\NSIS\makensis.exe'
-          } else {
-            $makensisPath = $makensis.Source
+          if (-not $makensis -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress | Out-Host
+            $makensis = Get-Command makensis -ErrorAction SilentlyContinue
           }
+          $makensisPath = if ($makensis) { $makensis.Source } else { 'C:\Program Files (x86)\NSIS\makensis.exe' }
           if (-not (Test-Path $makensisPath)) { throw "makensis.exe not found" }
 
           & $makensisPath "/DVERSION=$version" "/DSRC_EXE=..\..\target\release\ArchiveHelper.exe" "/DOUT_FILE=$outExe" "/DICON_PATH=icons\icon.ico" 'crates/archive-helper-gui/installer.nsi'
