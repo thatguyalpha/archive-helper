@@ -67,13 +67,11 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
         return Err(ArchiveError::EmptySource);
     }
 
-    // Filter out redundant sources (e.g. child folder when parent is already selected)
     let filtered_sources = filter_redundant_sources(sources);
     if filtered_sources.is_empty() {
         return Err(ArchiveError::EmptySource);
     }
 
-    // Verify all filtered sources exist
     for src in &filtered_sources {
         if !src.exists() {
             return Err(ArchiveError::SourceNotFound(src.clone()));
@@ -103,10 +101,8 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
             .unwrap_or_else(|| "entry".to_string());
 
         if meta.is_dir() {
-            // Walk directory using walkdir for resilient, non-blocking traversal
             let walker = walkdir::WalkDir::new(src).follow_links(false);
 
-            // Add the root folder entry itself if multi-source
             if is_multi_source {
                 let dir_archive_path = format!("{}/", file_name);
                 entries.push(DiscoveredEntry {
@@ -126,12 +122,10 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                 };
 
                 let entry_path = entry.path();
-                // Skip the root folder itself if walking
                 if entry_path == *src {
                     continue;
                 }
 
-                // Never package ArchiveHelper temporary files
                 if crate::journal::is_archive_helper_temp_file(entry_path) {
                     continue;
                 }
@@ -179,7 +173,6 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                     total_bytes += size;
                     total_files += 1;
 
-                    // Extension prediction check
                     if predict_ext {
                         let lower = rel_str.to_ascii_lowercase();
                         if lower.ends_with(".osu") {
@@ -201,7 +194,6 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                 });
             }
         } else {
-            // Single file
             if crate::journal::is_archive_helper_temp_file(src) {
                 continue;
             }

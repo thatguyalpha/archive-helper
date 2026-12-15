@@ -121,7 +121,6 @@ pub fn cleanup_orphaned_temp_files_at(journal_path: &Path) -> Vec<PathBuf> {
     let mut cleaned = Vec::new();
 
     for path in entries {
-        // Strict security assertion: NEVER delete any file that doesn't strictly match the temp pattern
         if !is_archive_helper_temp_file(&path) {
             tracing::warn!(
                 "Ignoring untrusted journal entry '{}' (does not match .archive-helper-*.tmp)",
@@ -132,11 +131,9 @@ pub fn cleanup_orphaned_temp_files_at(journal_path: &Path) -> Vec<PathBuf> {
 
         let norm = normalize_extended_path(&path);
         if !norm.exists() {
-            // File is already gone, no need to keep in journal
             continue;
         }
 
-        // Attempt resilient deletion (retrying up to 3 times with 100ms backoff)
         match safe_delete_file(&path, 3, Duration::from_millis(100)) {
             Ok(_) => {
                 tracing::info!("Cleaned up orphaned temporary file: {}", path.display());
@@ -222,19 +219,16 @@ mod tests {
         fs::write(&fake_temp1, b"temp data 1")?;
         fs::write(&fake_temp2, b"temp data 2")?;
 
-        // 1. Register files
         register_temp_file_at(&journal_file, &fake_temp1);
         register_temp_file_at(&journal_file, &fake_temp2);
 
         let entries = load_journal_entries(&journal_file);
         assert_eq!(entries.len(), 2);
 
-        // 2. Unregister one file
         unregister_temp_file_at(&journal_file, &fake_temp1);
         let entries = load_journal_entries(&journal_file);
         assert_eq!(entries.len(), 1);
 
-        // 3. Cleanup remaining orphaned file
         let cleaned = cleanup_orphaned_temp_files_at(&journal_file);
         assert_eq!(cleaned.len(), 1);
         assert!(
@@ -242,7 +236,6 @@ mod tests {
             "Orphaned temp file 2 must have been deleted"
         );
 
-        // Journal should now be cleaned/empty
         let entries = load_journal_entries(&journal_file);
         assert!(entries.is_empty());
 
@@ -257,7 +250,6 @@ mod tests {
         let important_file = dir.path().join("user_document.txt");
         fs::write(&important_file, b"cannot be deleted")?;
 
-        // Write important file directly to journal
         save_journal_entries(&journal_file, &[important_file.clone()]);
 
         let cleaned = cleanup_orphaned_temp_files_at(&journal_file);

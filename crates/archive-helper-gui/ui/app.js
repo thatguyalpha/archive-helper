@@ -1,5 +1,3 @@
-// Archive Helper UI Client
-// Safe Tauri API resolvers
 function getInvoke() {
   return window.__TAURI__?.core?.invoke || window.__TAURI__?.invoke;
 }
@@ -24,13 +22,11 @@ async function listen(event, cb) {
   console.warn('Tauri listen unavailable:', event);
 }
 
-// Disable default browser right-click context menu (Back, Reload, Inspect, etc.)
 document.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   return false;
 });
 
-// Disable browser navigation / refresh shortcuts (F5, Ctrl+R)
 document.addEventListener('keydown', (e) => {
   if (e.key === 'F5' || (e.ctrlKey && (e.key === 'r' || e.key === 'R'))) {
     e.preventDefault();
@@ -43,7 +39,6 @@ let customUnzipDestination = null;
 let pendingZipPaths = [];
 let isOperationRunning = false;
 
-// DOM Elements
 const dropZip = document.getElementById('dropZip');
 const btnFolderZip = document.getElementById('btnFolderZip');
 const chkDeleteZip = document.getElementById('chkDeleteZip');
@@ -101,7 +96,6 @@ let grandTotalFiles = 0;
 let isFollowEnabled = true;
 let lastScrollTime = 0;
 
-// Format Bytes
 function formatBytes(bytes, useBinary) {
   if (bytes === 0) return '0 B';
   const k = useBinary ? 1024 : 1000;
@@ -112,7 +106,6 @@ function formatBytes(bytes, useBinary) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
-// 1. Initialize Settings
 async function initSettings() {
   try {
     console.log('initSettings starting...');
@@ -134,7 +127,6 @@ async function initSettings() {
     updateUnitModeDisplay(currentSettings.UseBinaryUnits ?? true);
     updateAlwaysOnTopDisplay(currentSettings.AlwaysOnTop ?? false);
 
-    // Check Admin Elevation State
     const isAdmin = await invoke('is_running_as_admin');
     if (isAdmin) {
       btnAdmin.classList.add('is-admin');
@@ -181,13 +173,11 @@ function persistSettings() {
   invoke('save_settings', { settings: currentSettings }).catch(console.error);
 }
 
-// Attach Checkbox Listeners
 [
   chkDeleteZip, chkFastZip, chkPredictExt, chkKeepMtimeZip, chkSingleFolderZip,
   chkDeleteUnzip, chkFastUnzip, chkKeepTopDir, chkKeepMtimeUnzip,
 ].forEach(chk => chk.addEventListener('change', persistSettings));
 
-// 2. Button Functions (bound globally for inline & event listeners)
 window.toggleUnitMode = () => {
   const isBinary = !(currentSettings.UseBinaryUnits ?? true);
   currentSettings.UseBinaryUnits = isBinary;
@@ -219,7 +209,6 @@ btnAlwaysOnTop.addEventListener('click', window.toggleAlwaysOnTop);
 btnAdmin.addEventListener('click', window.triggerAdmin);
 btnExit.addEventListener('click', window.triggerExit);
 
-// Pick Destination Folder Click
 btnFolderZip.addEventListener('click', async (e) => {
   e.stopPropagation();
   const folder = await invoke('pick_folder');
@@ -238,7 +227,6 @@ btnFolderUnzip.addEventListener('click', async (e) => {
   }
 });
 
-// 3. Drag and Drop Sub-target Hit Testing
 function clearDragHighlights() {
   dropZip.classList.remove('drag-over');
   btnFolderZip.classList.remove('drag-target');
@@ -295,7 +283,6 @@ listen('window-drag-drop', async (e) => {
   }
 });
 
-// 4. Trigger Operations
 async function triggerZip(paths) {
   if (isOperationRunning) return;
 
@@ -380,7 +367,6 @@ async function triggerUnzip(paths) {
   }
 }
 
-// 5. Modal Handlers
 btnModalCancel.addEventListener('click', () => {
   singleZipModal.classList.add('hidden');
   pendingZipPaths = [];
@@ -407,7 +393,6 @@ inputZipName.addEventListener('keydown', (e) => {
   }
 });
 
-// 6. Queue Flyout Management (Hover & Pin)
 function showQueuePopup() {
   if (popupCloseTimeout) {
     clearTimeout(popupCloseTimeout);
@@ -433,11 +418,9 @@ function scheduleCloseQueuePopup(immediate = false) {
   }, 600);
 }
 
-// Hover on progress rings cluster
 globalProgressTrigger.addEventListener('mouseenter', showQueuePopup);
 globalProgressTrigger.addEventListener('mouseleave', () => scheduleCloseQueuePopup(false));
 
-// Hover on popup itself
 popupQueue.addEventListener('mouseenter', () => {
   if (popupCloseTimeout) {
     clearTimeout(popupCloseTimeout);
@@ -446,12 +429,10 @@ popupQueue.addEventListener('mouseenter', () => {
 });
 popupQueue.addEventListener('mouseleave', () => scheduleCloseQueuePopup(false));
 
-// Prevent clicks inside popup from bubbling to document (which closes pinned popup)
 popupQueue.addEventListener('click', (e) => {
   e.stopPropagation();
 });
 
-// Click progress rings to toggle pin
 globalProgressTrigger.addEventListener('click', (e) => {
   e.stopPropagation();
   isQueuePinned = !isQueuePinned;
@@ -462,7 +443,6 @@ globalProgressTrigger.addEventListener('click', (e) => {
   }
 });
 
-// Click outside unpins and closes popup
 document.addEventListener('click', (e) => {
   if (isQueuePinned && !popupQueue.contains(e.target) && !globalProgressTrigger.contains(e.target)) {
     isQueuePinned = false;
@@ -590,7 +570,6 @@ if (btnFollow) {
 function triggerAutoScroll(forceTeleport = false) {
   if (!isFollowEnabled || queueItems.length === 0 || !queueItemsList) return;
 
-  // 1. Identify all active (non-completed) working operations
   const activeIndices = [];
   for (let i = 0; i < queueItems.length; i++) {
     if (!queueItems[i].completed) {
@@ -602,9 +581,6 @@ function triggerAutoScroll(forceTeleport = false) {
 
   if (activeIndices.length === 0) return;
 
-  // 2. Multithread target:
-  // "make it either have the lowest working operation in the middle or have the middle of the working operations in the middle"
-  // We pick the middle working operation of the active set to center the active cluster
   const middleIdx = activeIndices[Math.floor(activeIndices.length / 2)];
   const targetItem = queueItems[middleIdx];
   if (!targetItem) return;
@@ -612,7 +588,6 @@ function triggerAutoScroll(forceTeleport = false) {
   const targetEl = document.getElementById(`qItem_${targetItem.id}`);
   if (!targetEl) return;
 
-  // 3. Calculate position to center the working item vertically in the viewport
   const viewportHeight = queueItemsList.clientHeight;
   const itemHeight = targetEl.clientHeight;
   const targetScrollTop = Math.max(0, targetEl.offsetTop - (viewportHeight / 2) + (itemHeight / 2));
@@ -620,14 +595,12 @@ function triggerAutoScroll(forceTeleport = false) {
   const currentScrollTop = queueItemsList.scrollTop;
   const delta = Math.abs(currentScrollTop - targetScrollTop);
 
-  // If already centered (within 4px), don't trigger unnecessary scroll
   if (delta < 4 && !forceTeleport) return;
 
   const now = performance.now();
   const timeSinceLast = now - lastScrollTime;
   lastScrollTime = now;
 
-  // "make it smoothly scroll down instead of teleporting. when its going too fast, then itll teleport."
   const isGoingTooFast = timeSinceLast < 140 || delta > 120;
 
   if (forceTeleport || isGoingTooFast) {
@@ -640,7 +613,6 @@ function triggerAutoScroll(forceTeleport = false) {
   }
 }
 
-// 7. Progress & Completed Event Listeners
 function resetProgress(isZip) {
   badgeCompleted.style.opacity = '0';
   badgeCompleted.style.pointerEvents = 'none';
@@ -661,7 +633,6 @@ listen('op-init', (e) => {
   grandTotalBytes = p.grand_total_bytes;
   grandTotalFiles = p.grand_total_files;
 
-  // 1. Fully regenerate queue items
   queueItems = p.items.map(it => ({
     id: it.id,
     name: it.name,
@@ -677,7 +648,6 @@ listen('op-init', (e) => {
   renderQueue();
   triggerAutoScroll(true);
 
-  // 2. Pre-populate totals upfront on status bar and rings
   resetProgress(p.is_zip);
   const isBinary = currentSettings.UseBinaryUnits ?? true;
   txtCounter.textContent = `0/${p.total_items}`;
@@ -715,7 +685,6 @@ listen('op-progress', (e) => {
   const p = e.payload;
   const isBinary = currentSettings.UseBinaryUnits ?? true;
 
-  // 1. Update the specific item in queue flyout
   const targetName = p.current_item_name || '';
   let qItem = queueItems.find(q =>
     q.name === targetName ||
@@ -738,7 +707,6 @@ listen('op-progress', (e) => {
     triggerAutoScroll(false);
   }
 
-  // 2. Aggregate global progress across ALL items in the batch
   let processedBytesAll = 0;
   let processedFilesAll = 0;
   let completedCount = 0;
@@ -760,7 +728,6 @@ listen('op-progress', (e) => {
   arcBytes.style.strokeDashoffset = OUTER_CIRCUMFERENCE * (1 - byteRatio);
   arcFiles.style.strokeDashoffset = INNER_CIRCUMFERENCE * (1 - fileRatio);
 
-  // Progressive Status Updates showing total across all operations
   txtCounter.textContent = `${completedCount}/${queueItems.length}`;
   if (grandTotalBytes > 0) {
     txtSummaryBytes.textContent = `${formatBytes(processedBytesAll, isBinary)} / ${formatBytes(grandTotalBytes, isBinary)}`;
@@ -781,22 +748,18 @@ listen('op-completed', (e) => {
   const isBinary = currentSettings.UseBinaryUnits ?? true;
 
   if (res.success) {
-    // Fill rings to 100%
     arcBytes.style.strokeDashoffset = '0';
     arcFiles.style.strokeDashoffset = '0';
 
-    // Show checkmark badge
     progressArcsGroup.style.opacity = '0';
     badgeCompleted.style.opacity = '1';
     badgeCompleted.style.pointerEvents = 'auto';
 
-    // Final summary text: e.g. "285/285  33.45 GiB (20113)"
     txtCounter.textContent = `${res.items_completed}/${res.total_items}`;
     txtSummaryBytes.textContent = formatBytes(res.total_bytes, isBinary);
     txtSummaryFiles.textContent = `(${res.total_files})`;
     panelSummary.style.display = 'flex';
 
-    // Mark remaining queue items completed if not already marked
     queueItems.forEach(q => {
       if (!q.completed) {
         q.completed = true;
@@ -807,7 +770,6 @@ listen('op-completed', (e) => {
       }
     });
 
-    // Auto-reset global rings after 3.5 seconds
     setTimeout(() => {
       if (!isOperationRunning) {
         badgeCompleted.style.opacity = '0';
@@ -823,5 +785,4 @@ listen('op-completed', (e) => {
   }
 });
 
-// Start
 initSettings();

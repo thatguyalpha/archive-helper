@@ -58,8 +58,7 @@ impl BatchCoordinator {
         }
     }
 
-    /// Executes a list of tasks using a work-stealing thread pool, streaming progress updates
-    /// to the returned crossbeam receiver.
+    /// Executes tasks across worker threads and streams progress updates.
     pub fn execute_batch(
         &self,
         tasks: Vec<BatchTask>,

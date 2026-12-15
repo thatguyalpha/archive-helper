@@ -87,7 +87,7 @@ impl CancellationToken {
     }
 }
 
-/// Throttled progress reporter that prevents UI thread message flooding on fast NVMe drives.
+/// Throttled progress reporter (40ms default interval).
 pub struct ProgressReporter {
     operation_id: String,
     item_name: String,
