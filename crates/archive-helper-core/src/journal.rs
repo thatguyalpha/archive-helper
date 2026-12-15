@@ -1,18 +1,18 @@
-use crate::fs::{normalize_extended_path, safe_delete_file, strip_extended_prefix};
+use crate::fs::{normalize_extended_path, safe_delete_file};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+type JournalCache = HashMap<PathBuf, Vec<(PathBuf, PathBuf)>>;
+static JOURNAL_CACHE: Mutex<Option<JournalCache>> = Mutex::new(None);
 
 /// Returns whether a given path conforms to the ArchiveHelper temporary file pattern:
 /// `.archive-helper-<id>.tmp`.
 pub fn is_archive_helper_temp_file(path: &Path) -> bool {
-    let stripped = strip_extended_prefix(path);
-    let file_name = match stripped.file_name().and_then(|n| n.to_str()) {
-        Some(name) => name,
-        None => return false,
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
     };
     file_name.starts_with(".archive-helper-") && file_name.ends_with(".tmp")
 }
@@ -47,39 +47,105 @@ fn load_journal_entries(journal_path: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn save_journal_entries(journal_path: &Path, entries: &[PathBuf]) {
-    if entries.is_empty() {
-        if journal_path.exists() {
-            let _ = fs::remove_file(journal_path);
-        }
-        return;
-    }
-
-    if let Some(parent) = journal_path.parent() {
+fn write_journal_atomic(journal_path: &Path, json: &str) {
+    if let Some(parent) = journal_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         let _ = fs::create_dir_all(parent);
     }
 
-    if let Ok(json) = serde_json::to_string_pretty(entries) {
-        let _ = fs::write(journal_path, json);
+    let tmp_name = format!(
+        "{}.{}.tmp",
+        journal_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("active_tmp_files.json"),
+        fastrand::u64(..)
+    );
+    let tmp_path = match journal_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    if fs::write(&tmp_path, json).is_ok() {
+        if fs::rename(&tmp_path, journal_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::write(journal_path, json);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+fn save_journal_entries(journal_path: &Path, entries: &[PathBuf]) {
+    if entries.is_empty() {
+        let _ = fs::remove_file(journal_path);
+        return;
+    }
+
+    if let Ok(json) = serde_json::to_string(entries) {
+        write_journal_atomic(journal_path, &json);
+    }
+}
+
+fn save_cached_entries(journal_path: &Path, entries: &[(PathBuf, PathBuf)]) {
+    if entries.is_empty() {
+        let _ = fs::remove_file(journal_path);
+        return;
+    }
+
+    let raw: Vec<&PathBuf> = entries.iter().map(|(raw, _)| raw).collect();
+    if let Ok(json) = serde_json::to_string(&raw) {
+        write_journal_atomic(journal_path, &json);
     }
 }
 
 fn normalize_for_comparison(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(canon) = dunce::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let canon_parent = if parent.as_os_str().is_empty() {
+            dunce::canonicalize(Path::new("."))
+        } else {
+            dunce::canonicalize(parent)
+        };
+        if let Ok(canon_parent) = canon_parent {
+            return canon_parent.join(name);
+        }
+    }
+    crate::fs::clean_path_components(path)
+}
+
+fn ensure_cached<'a>(
+    cache: &'a mut JournalCache,
+    journal_path: &Path,
+) -> &'a mut Vec<(PathBuf, PathBuf)> {
+    if !cache.contains_key(journal_path) {
+        let loaded = load_journal_entries(journal_path)
+            .into_iter()
+            .map(|raw| {
+                let norm = normalize_for_comparison(&raw);
+                (raw, norm)
+            })
+            .collect();
+        cache.insert(journal_path.to_path_buf(), loaded);
+    }
+    cache
+        .get_mut(journal_path)
+        .expect("journal_path was just inserted")
 }
 
 /// Registers an active temporary file with the journal at a custom path.
 pub fn register_temp_file_at(journal_path: &Path, path: &Path) {
-    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries = load_journal_entries(journal_path);
+    let mut guard = JOURNAL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let entries = ensure_cached(cache, journal_path);
 
     let target_norm = normalize_for_comparison(path);
-    if !entries
-        .iter()
-        .any(|e| normalize_for_comparison(e) == target_norm)
-    {
-        entries.push(path.to_path_buf());
-        save_journal_entries(journal_path, &entries);
+    if !entries.iter().any(|(_, norm)| *norm == target_norm) {
+        entries.push((path.to_path_buf(), target_norm));
+        save_cached_entries(journal_path, entries);
     }
 }
 
@@ -91,15 +157,16 @@ pub fn register_temp_file(path: &Path) {
 
 /// Unregisters an active temporary file from the journal at a custom path.
 pub fn unregister_temp_file_at(journal_path: &Path, path: &Path) {
-    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries = load_journal_entries(journal_path);
+    let mut guard = JOURNAL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let entries = ensure_cached(cache, journal_path);
 
     let target_norm = normalize_for_comparison(path);
     let original_len = entries.len();
-    entries.retain(|e| normalize_for_comparison(e) != target_norm);
+    entries.retain(|(_, norm)| *norm != target_norm);
 
     if entries.len() != original_len {
-        save_journal_entries(journal_path, &entries);
+        save_cached_entries(journal_path, entries);
     }
 }
 
@@ -111,9 +178,12 @@ pub fn unregister_temp_file(path: &Path) {
 
 /// Sweeps the journal at the specified path and deletes all orphaned temporary files.
 pub fn cleanup_orphaned_temp_files_at(journal_path: &Path) -> Vec<PathBuf> {
-    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = JOURNAL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+
     let entries = load_journal_entries(journal_path);
     if entries.is_empty() {
+        cache.remove(journal_path);
         return Vec::new();
     }
 
@@ -152,6 +222,18 @@ pub fn cleanup_orphaned_temp_files_at(journal_path: &Path) -> Vec<PathBuf> {
     }
 
     save_journal_entries(journal_path, &remaining);
+    if remaining.is_empty() {
+        cache.remove(journal_path);
+    } else {
+        let cached_remaining = remaining
+            .into_iter()
+            .map(|raw| {
+                let norm = normalize_for_comparison(&raw);
+                (raw, norm)
+            })
+            .collect();
+        cache.insert(journal_path.to_path_buf(), cached_remaining);
+    }
     cleaned
 }
 
@@ -250,7 +332,7 @@ mod tests {
         let important_file = dir.path().join("user_document.txt");
         fs::write(&important_file, b"cannot be deleted")?;
 
-        save_journal_entries(&journal_file, &[important_file.clone()]);
+        save_journal_entries(&journal_file, std::slice::from_ref(&important_file));
 
         let cleaned = cleanup_orphaned_temp_files_at(&journal_file);
         assert!(cleaned.is_empty());
@@ -278,6 +360,67 @@ mod tests {
         assert!(!temp1.exists());
         assert!(!temp2.exists());
         assert!(regular.exists(), "Regular file must remain untouched");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_journal_concurrent_register_unregister_and_cache_coherence(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let journal_file = dir.path().join("concurrent_tmp_files.json");
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let j_path = journal_file.clone();
+            let base = dir.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..15 {
+                    let f = base.join(format!(".archive-helper-{}-{}.tmp", t, i));
+                    fs::write(&f, b"x").unwrap();
+                    register_temp_file_at(&j_path, &f);
+                    if i % 2 == 0 {
+                        unregister_temp_file_at(&j_path, &f);
+                        let _ = fs::remove_file(&f);
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let on_disk = load_journal_entries(&journal_file);
+        assert_eq!(on_disk.len(), 4 * 7);
+
+        // Verify compact JSON (no pretty-print newlines)
+        let raw_json = fs::read_to_string(&journal_file)?;
+        assert!(!raw_json.contains('\n'));
+
+        // Write a different entry directly to disk while cache is warm, then verify cleanup reads fresh from disk.
+        let direct_orphan = dir.path().join(".archive-helper-direct-orphan.tmp");
+        fs::write(&direct_orphan, b"orphan")?;
+        save_journal_entries(&journal_file, std::slice::from_ref(&direct_orphan));
+
+        let cleaned = cleanup_orphaned_temp_files_at(&journal_file);
+        assert_eq!(cleaned.len(), 1);
+        assert!(!direct_orphan.exists());
+        assert!(!journal_file.exists());
+
+        // Cache should be synchronized/invalidated so subsequent register starts from empty state.
+        let fresh_tmp = dir.path().join(".archive-helper-fresh.tmp");
+        fs::write(&fresh_tmp, b"fresh")?;
+        register_temp_file_at(&journal_file, &fresh_tmp);
+        assert_eq!(load_journal_entries(&journal_file).len(), 1);
+
+        // Duplicate registration with uncleaned `.` segment should deduplicate cleanly.
+        let dot_alias = dir.path().join(".").join(".archive-helper-fresh.tmp");
+        register_temp_file_at(&journal_file, &dot_alias);
+        assert_eq!(load_journal_entries(&journal_file).len(), 1);
+
+        unregister_temp_file_at(&journal_file, &fresh_tmp);
+        assert!(!journal_file.exists());
 
         Ok(())
     }

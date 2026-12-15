@@ -1,15 +1,23 @@
 use crate::error::{ArchiveError, ArchiveWarning};
 use crate::fs::{
-    is_same_or_child_path, normalize_extended_path, open_resilient_read, safe_delete_file,
-    strip_extended_prefix,
+    normalize_extended_path, normalize_output_path, open_resilient_read, safe_delete_file,
+    strip_extended_prefix, validate_archive_name,
 };
-use crate::progress::{CancellationToken, OperationStage, ProgressReporter, ProgressUpdate};
+use crate::progress::{CancellationToken, OperationStage, ProgressUpdate, SharedProgress};
+use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use zip::ZipArchive;
+use std::fs::{File, FileTimes};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use zip::read::ZipArchiveMetadata;
+use zip::{CompressionMethod, DateTime, HasZipMetadata, ZipArchive, ZipReadOptions};
+
+const WORKER_READ_BUF_SIZE: usize = 64 * 1024;
+const WORKER_STAGING_BUF_SIZE: usize = 1024 * 1024;
+const PREALLOC_THRESHOLD_BYTES: u64 = 64 * 1024;
 
 /// Options for archive extraction.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -56,18 +64,122 @@ pub struct ExtractResult {
     pub warnings: Vec<ArchiveWarning>,
 }
 
+/// A seek-preserving buffered file reader.
+///
+/// Unlike `std::io::BufReader`, `SeekFrom::Start` and `SeekFrom::Current` never
+/// discard the in-memory buffer. Seeks that land within the currently buffered
+/// `[buf_start_pos .. buf_start_pos + buf_len)` window are served directly from
+/// memory with zero syscalls, eliminating read amplification across thousands of
+/// small zip entries.
+struct BufferedFileReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+    buf_start_pos: u64,
+    buf_len: usize,
+    pos: u64,
+    inner_pos: u64,
+}
+
+impl<R: Read + Seek> BufferedFileReader<R> {
+    fn new(mut inner: R, capacity: usize) -> std::io::Result<Self> {
+        let pos = inner.stream_position()?;
+        let cap = capacity.max(4096);
+        Ok(Self {
+            inner,
+            buf: vec![0u8; cap],
+            buf_start_pos: 0,
+            buf_len: 0,
+            pos,
+            inner_pos: pos,
+        })
+    }
+}
+
+impl<R: Read + Seek> Read for BufferedFileReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+
+        let buf_end = self.buf_start_pos + self.buf_len as u64;
+        if self.pos >= self.buf_start_pos && self.pos < buf_end {
+            let offset = (self.pos - self.buf_start_pos) as usize;
+            let avail = &self.buf[offset..self.buf_len];
+            let to_copy = avail.len().min(out.len());
+            out[..to_copy].copy_from_slice(&avail[..to_copy]);
+            self.pos += to_copy as u64;
+            return Ok(to_copy);
+        }
+
+        if self.inner_pos != self.pos {
+            self.inner.seek(SeekFrom::Start(self.pos))?;
+            self.inner_pos = self.pos;
+        }
+
+        // Bypass the small read-ahead buffer for large reads.
+        if out.len() >= self.buf.len() {
+            let n = self.inner.read(out)?;
+            self.pos += n as u64;
+            self.inner_pos += n as u64;
+            return Ok(n);
+        }
+
+        self.buf_len = 0;
+        let n = self.inner.read(&mut self.buf)?;
+        self.buf_start_pos = self.pos;
+        self.buf_len = n;
+        self.inner_pos += n as u64;
+
+        if n == 0 {
+            return Ok(0);
+        }
+
+        let to_copy = n.min(out.len());
+        out[..to_copy].copy_from_slice(&self.buf[..to_copy]);
+        self.pos += to_copy as u64;
+        Ok(to_copy)
+    }
+}
+
+impl<R: Read + Seek> Seek for BufferedFileReader<R> {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let new_pos = match style {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid seek to a negative or overflowing position",
+                )
+            })?,
+            SeekFrom::End(delta) => {
+                let end_pos = self.inner.seek(SeekFrom::End(0))?;
+                self.inner_pos = end_pos;
+                end_pos.checked_add_signed(delta).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })?
+            }
+        };
+        self.pos = new_pos;
+        Ok(new_pos)
+    }
+}
+
 /// Inspects a zip archive's central directory and returns (total_uncompressed_bytes, total_files).
 pub fn inspect_zip(path: &Path) -> Result<(u64, usize), ArchiveError> {
     let file = open_resilient_read(path)?;
-    let mut zip = ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
+    let reader = BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?;
+    let zip = ZipArchive::new(reader)?;
     let mut bytes = 0u64;
     let mut files = 0usize;
     for i in 0..zip.len() {
-        if let Ok(entry) = zip.by_index_raw(i) {
-            if !entry.is_dir() {
-                bytes += entry.size();
-                files += 1;
-            }
+        if let Ok(entry) = zip.by_index_data(i)
+            && !entry.is_dir()
+        {
+            bytes += entry.size();
+            files += 1;
         }
     }
     Ok((bytes, files))
@@ -75,11 +187,211 @@ pub fn inspect_zip(path: &Path) -> Result<(u64, usize), ArchiveError> {
 
 struct EntryDescriptor {
     index: usize,
-    #[allow(dead_code)]
-    name: String,
     enclosed_path: PathBuf,
     is_dir: bool,
-    mtime: Option<filetime::FileTime>,
+    size: u64,
+    compressed_size: u64,
+    header_start: u64,
+    crc32: u32,
+    compression_method: CompressionMethod,
+    is_encrypted: bool,
+    mtime: Option<SystemTime>,
+}
+
+fn zip_datetime_to_system_time(dt: DateTime) -> Option<SystemTime> {
+    let year = dt.year() as i32;
+    let month = time::Month::try_from(dt.month()).ok()?;
+    let date = time::Date::from_calendar_date(year, month, dt.day()).ok()?;
+    let time = time::Time::from_hms(dt.hour(), dt.minute(), dt.second()).ok()?;
+    let pdt = time::PrimitiveDateTime::new(date, time);
+    Some(SystemTime::from(pdt.assume_utc()))
+}
+
+#[cfg(windows)]
+fn preallocate_file(file: &File, size: u64) {
+    if size < PREALLOC_THRESHOLD_BYTES {
+        return;
+    }
+    let Ok(alloc_size) = i64::try_from(size) else {
+        return;
+    };
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAllocationInfo, FILE_ALLOCATION_INFO, SetFileInformationByHandle,
+    };
+    let info = FILE_ALLOCATION_INFO {
+        AllocationSize: alloc_size,
+    };
+    unsafe {
+        let _ = SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileAllocationInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_ALLOCATION_INFO>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn preallocate_file(_file: &File, _size: u64) {}
+
+/// Deduplicates directory paths to leaf-only directories so `create_dir_all` is
+/// never called redundantly for parent directories.
+fn collect_leaf_dirs(descriptors: &[EntryDescriptor]) -> Vec<&Path> {
+    let mut dir_set: HashSet<&Path> = HashSet::new();
+    for desc in descriptors {
+        let rel_dir = if desc.is_dir {
+            desc.enclosed_path.as_path()
+        } else if let Some(parent) = desc.enclosed_path.parent() {
+            parent
+        } else {
+            continue;
+        };
+        if !rel_dir.as_os_str().is_empty() {
+            dir_set.insert(rel_dir);
+        }
+    }
+
+    let mut non_leaves: HashSet<&Path> = HashSet::new();
+    for &dir in &dir_set {
+        let mut cur = dir.parent();
+        while let Some(parent) = cur {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if !non_leaves.insert(parent) {
+                break;
+            }
+            cur = parent.parent();
+        }
+    }
+
+    dir_set
+        .into_iter()
+        .filter(|d| !non_leaves.contains(d))
+        .collect()
+}
+
+fn is_safe_windows_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return false;
+    }
+    const FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    if seg.contains(|c: char| FORBIDDEN_CHARS.contains(&c) || (c as u32) < 32) {
+        return false;
+    }
+    let stem = seg.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    if stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) {
+        let last_char = stem.chars().nth(3).unwrap_or('\0');
+        if "123456789¹²³".contains(last_char) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_entry_path(rel_path: &Path, is_dir: bool) -> bool {
+    if !is_dir && rel_path.as_os_str().is_empty() {
+        return false;
+    }
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(os_str) => {
+                let seg = os_str.to_string_lossy();
+                if !is_safe_windows_segment(&seg) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn sanitize_folder_stem(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['.', ' ']);
+    if validate_archive_name(trimmed).is_ok() {
+        trimmed.to_string()
+    } else {
+        "Extracted".to_string()
+    }
+}
+
+fn is_meta_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_reparse_or_symlink(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(is_meta_reparse_or_symlink(&meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_safe_dir_tree(target_dir: &Path, leaf_dirs: &[&Path]) -> Result<(), ArchiveError> {
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::with_capacity(leaf_dirs.len() * 2 + 1);
+    verified_dirs.insert(target_dir.to_path_buf());
+
+    for rel_dir in leaf_dirs {
+        let mut cur = target_dir.to_path_buf();
+        for comp in rel_dir.components() {
+            cur.push(comp);
+            if verified_dirs.contains(&cur) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_meta_reparse_or_symlink(&meta) {
+                        return Err(ArchiveError::ZipSlipDetected(
+                            rel_dir.to_string_lossy().into_owned(),
+                        ));
+                    }
+                    verified_dirs.insert(cur.clone());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&cur) {
+                        Ok(()) => {
+                            verified_dirs.insert(cur.clone());
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let meta = std::fs::symlink_metadata(&cur)?;
+                            if is_meta_reparse_or_symlink(&meta) {
+                                return Err(ArchiveError::ZipSlipDetected(
+                                    rel_dir.to_string_lossy().into_owned(),
+                                ));
+                            }
+                            verified_dirs.insert(cur.clone());
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Atomically creates a file using OS `CREATE_NEW` flags.
@@ -91,9 +403,14 @@ fn create_collision_safe_file(base_path: &Path) -> std::io::Result<(File, PathBu
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
 
+    let is_collision = |err: &std::io::Error, path: &Path| {
+        err.kind() == std::io::ErrorKind::AlreadyExists
+            || (err.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir())
+    };
+
     match options.open(base_path) {
         Ok(file) => Ok((file, base_path.to_path_buf())),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(e) if is_collision(&e, base_path) => {
             let parent = base_path.parent().unwrap_or_else(|| Path::new("."));
             let stem = base_path
                 .file_stem()
@@ -109,7 +426,7 @@ fn create_collision_safe_file(base_path: &Path) -> std::io::Result<(File, PathBu
                 let candidate_path = parent.join(candidate_name);
                 match options.open(&candidate_path) {
                     Ok(file) => return Ok((file, candidate_path)),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) if is_collision(&err, &candidate_path) => continue,
                     Err(err) => return Err(err),
                 }
             }
@@ -122,12 +439,213 @@ fn create_collision_safe_file(base_path: &Path) -> std::io::Result<(File, PathBu
     }
 }
 
+struct WorkerState {
+    reader: Option<BufferedFileReader<File>>,
+    staging_buf: Vec<u8>,
+}
+
+impl WorkerState {
+    fn new() -> Self {
+        Self {
+            reader: None,
+            staging_buf: vec![0u8; WORKER_STAGING_BUF_SIZE],
+        }
+    }
+
+    fn split_mut(
+        &mut self,
+        archive_path: &Path,
+    ) -> Result<(&mut BufferedFileReader<File>, &mut [u8]), ArchiveError> {
+        if self.reader.is_none() {
+            let file = open_resilient_read(archive_path)?;
+            self.reader = Some(BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?);
+        }
+        let reader = self.reader.as_mut().expect("reader initialized above");
+        Ok((reader, &mut self.staging_buf))
+    }
+}
+
+struct ExtractContext<'a> {
+    archive_path: &'a Path,
+    metadata: &'a ZipArchiveMetadata,
+    target_dir: &'a Path,
+    keep_mtime: bool,
+    cancellation: Option<&'a CancellationToken>,
+    progress: &'a SharedProgress,
+}
+
+fn check_cancelled(cancellation: Option<&CancellationToken>) -> Result<(), ArchiveError> {
+    if let Some(token) = cancellation {
+        token.check_cancelled()?;
+    }
+    Ok(())
+}
+
+fn extract_stored_entry(
+    ctx: &ExtractContext<'_>,
+    desc: &EntryDescriptor,
+    state: &mut WorkerState,
+    out_file: &mut File,
+) -> Result<(), ArchiveError> {
+    if desc.size == 0 {
+        if desc.crc32 != 0 {
+            return Err(ArchiveError::Zip(zip::result::ZipError::InvalidArchive(
+                Cow::Owned(format!(
+                    "CRC32 mismatch for empty entry '{}': expected {:#010x}, got 0x00000000",
+                    desc.enclosed_path.display(),
+                    desc.crc32
+                )),
+            )));
+        }
+        return Ok(());
+    }
+
+    let entry = ctx.metadata.entry(desc.index)?;
+    let (reader, staging_buf) = state.split_mut(ctx.archive_path)?;
+    let data_start = entry.get_metadata().data_start(reader)?;
+    reader.seek(SeekFrom::Start(data_start))?;
+
+    let mut remaining = desc.size;
+    let mut hasher = crc32fast::Hasher::new();
+
+    while remaining > 0 {
+        check_cancelled(ctx.cancellation)?;
+
+        let want = (remaining as usize).min(staging_buf.len());
+        let n = match reader.read(&mut staging_buf[..want]) {
+            Ok(0) => {
+                return Err(ArchiveError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "Unexpected EOF while reading stored entry '{}'",
+                        desc.enclosed_path.display()
+                    ),
+                )));
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ArchiveError::Io(e)),
+        };
+
+        let chunk = &staging_buf[..n];
+        hasher.update(chunk);
+        out_file.write_all(chunk)?;
+
+        remaining -= n as u64;
+        ctx.progress
+            .add_bytes_and_report_lazy(n as u64, OperationStage::Extracting, || {
+                Some(desc.enclosed_path.to_string_lossy().into_owned())
+            });
+    }
+
+    let computed_crc = hasher.finalize();
+    if computed_crc != desc.crc32 {
+        return Err(ArchiveError::Zip(zip::result::ZipError::InvalidArchive(
+            Cow::Owned(format!(
+                "CRC32 mismatch for '{}': expected {:#010x}, got {:#010x}",
+                desc.enclosed_path.display(),
+                desc.crc32,
+                computed_crc
+            )),
+        )));
+    }
+
+    Ok(())
+}
+
+fn extract_fallback_entry(
+    ctx: &ExtractContext<'_>,
+    desc: &EntryDescriptor,
+    state: &mut WorkerState,
+    out_file: &mut File,
+) -> Result<(), ArchiveError> {
+    let entry = ctx.metadata.entry(desc.index)?;
+    let (reader, staging_buf) = state.split_mut(ctx.archive_path)?;
+    let mut zip_file = entry.with_reader(reader, ZipReadOptions::new())?;
+
+    loop {
+        check_cancelled(ctx.cancellation)?;
+
+        let n = match zip_file.read(staging_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ArchiveError::Io(e)),
+        };
+
+        out_file.write_all(&staging_buf[..n])?;
+        ctx.progress
+            .add_bytes_and_report_lazy(n as u64, OperationStage::Extracting, || {
+                Some(desc.enclosed_path.to_string_lossy().into_owned())
+            });
+    }
+
+    Ok(())
+}
+
+fn extract_one_file(
+    ctx: &ExtractContext<'_>,
+    desc: &EntryDescriptor,
+    state: &mut WorkerState,
+) -> Result<(), ArchiveError> {
+    check_cancelled(ctx.cancellation)?;
+
+    let base_out_path = ctx.target_dir.join(&desc.enclosed_path);
+    let (mut out_file, out_path) = create_collision_safe_file(&base_out_path)?;
+
+    if desc.size >= PREALLOC_THRESHOLD_BYTES {
+        preallocate_file(&out_file, desc.size);
+    }
+
+    let use_stored_fast_path = !desc.is_encrypted
+        && desc.compression_method == CompressionMethod::Stored
+        && desc.compressed_size == desc.size;
+
+    let write_res = if use_stored_fast_path {
+        extract_stored_entry(ctx, desc, state, &mut out_file)
+    } else {
+        extract_fallback_entry(ctx, desc, state, &mut out_file)
+    };
+
+    if let Err(err) = write_res {
+        drop(out_file);
+        let _ = std::fs::remove_file(&out_path);
+        return Err(err);
+    }
+
+    if ctx.keep_mtime
+        && let Some(mtime) = desc.mtime
+    {
+        let _ = out_file.set_times(FileTimes::new().set_modified(mtime));
+    }
+
+    drop(out_file);
+
+    ctx.progress
+        .inc_files_and_report_lazy(OperationStage::Extracting, || {
+            Some(desc.enclosed_path.to_string_lossy().into_owned())
+        });
+
+    Ok(())
+}
+
 /// Extracts a `.zip`, `.osz`, or `.osk` archive.
 pub fn extract_archive(
     archive_path: &Path,
     options: &UnzipOptions,
     cancellation: Option<&CancellationToken>,
     progress_tx: Option<crossbeam_channel::Sender<ProgressUpdate>>,
+) -> Result<ExtractResult, ArchiveError> {
+    extract_archive_with_id(archive_path, options, cancellation, progress_tx, None)
+}
+
+/// Extracts a `.zip`, `.osz`, or `.osk` archive with an optional caller-supplied `operation_id`.
+pub fn extract_archive_with_id(
+    archive_path: &Path,
+    options: &UnzipOptions,
+    cancellation: Option<&CancellationToken>,
+    progress_tx: Option<crossbeam_channel::Sender<ProgressUpdate>>,
+    operation_id: Option<&str>,
 ) -> Result<ExtractResult, ArchiveError> {
     let start_time = Instant::now();
     let archive_path = normalize_extended_path(archive_path);
@@ -141,62 +659,63 @@ pub fn extract_archive(
     }
 
     let file = open_resilient_read(&archive_path)?;
-    let mut zip = ZipArchive::new(BufReader::with_capacity(1024 * 1024, file))?;
+    let zip = ZipArchive::new(BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?)?;
 
-    let archive_stem = archive_path
+    let raw_stem = archive_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Extracted".to_string());
+    let archive_stem = sanitize_folder_stem(&raw_stem);
 
-    let base_dir = match &options.destination_dir {
+    let raw_base_dir = match &options.destination_dir {
         Some(dir) => dir.clone(),
         None => archive_path
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".")),
     };
+    let base_dir = normalize_output_path(&raw_base_dir);
 
     let target_dir = if options.keep_top_dir {
         base_dir.join(&archive_stem)
     } else {
-        base_dir
+        base_dir.clone()
     };
-
-    std::fs::create_dir_all(&target_dir)?;
 
     let mut total_bytes = 0u64;
     let mut total_files = 0usize;
     let mut descriptors = Vec::with_capacity(zip.len());
+    let keep_mtime = options.keep_mtime;
 
     for i in 0..zip.len() {
-        let entry = zip.by_index_raw(i)?;
+        if let Some(token) = cancellation {
+            token.check_cancelled()?;
+        }
+
+        let entry = zip.by_index_data(i)?;
         let name = match entry.name() {
-            Ok(n) => n.to_string(),
-            Err(_) => String::from_utf8_lossy(entry.name_raw()).to_string(),
+            Ok(n) => n.into_owned(),
+            Err(_) => String::from_utf8_lossy(entry.name_raw()).into_owned(),
         };
         let is_dir = entry.is_dir();
         let size = entry.size();
 
         let enclosed_path = match entry.enclosed_name() {
-            Some(p) => p.to_path_buf(),
+            Some(p) => p,
             None => {
                 return Err(ArchiveError::ZipSlipDetected(name));
             }
         };
 
-        let target_entry_path = target_dir.join(&enclosed_path);
-        if !is_same_or_child_path(&target_entry_path, &target_dir) {
+        if !is_safe_entry_path(&enclosed_path, is_dir) {
             return Err(ArchiveError::ZipSlipDetected(name));
         }
 
-        let mtime = entry.last_modified().and_then(|dt| {
-            let year = dt.year() as i32;
-            let month = time::Month::try_from(dt.month()).ok()?;
-            let date = time::Date::from_calendar_date(year, month, dt.day()).ok()?;
-            let time = time::Time::from_hms(dt.hour(), dt.minute(), dt.second()).ok()?;
-            let pdt = time::PrimitiveDateTime::new(date, time);
-            Some(filetime::FileTime::from_unix_time(pdt.assume_utc().unix_timestamp(), 0))
-        });
+        let mtime = if keep_mtime && !is_dir {
+            entry.last_modified().and_then(zip_datetime_to_system_time)
+        } else {
+            None
+        };
 
         if !is_dir {
             total_bytes += size;
@@ -205,101 +724,95 @@ pub fn extract_archive(
 
         descriptors.push(EntryDescriptor {
             index: i,
-            name,
             enclosed_path,
             is_dir,
+            size,
+            compressed_size: entry.compressed_size(),
+            header_start: entry.header_start(),
+            crc32: entry.crc32(),
+            compression_method: entry.compression(),
+            is_encrypted: entry.encrypted(),
             mtime,
         });
     }
 
-    let mut distinct_dirs = HashSet::new();
-    for desc in &descriptors {
-        let dest = target_dir.join(&desc.enclosed_path);
-        if desc.is_dir {
-            distinct_dirs.insert(dest);
-        } else if let Some(parent) = dest.parent() {
-            distinct_dirs.insert(parent.to_path_buf());
+    let metadata: Arc<ZipArchiveMetadata> = zip.metadata();
+    // Drop the scan handle before extraction / optional deletion.
+    drop(zip);
+
+    let leaf_dirs = collect_leaf_dirs(&descriptors);
+    std::fs::create_dir_all(&base_dir)?;
+    if options.keep_top_dir {
+        if is_reparse_or_symlink(&target_dir)? {
+            return Err(ArchiveError::ZipSlipDetected(archive_stem));
         }
+        std::fs::create_dir_all(&target_dir)?;
+    }
+    if !leaf_dirs.is_empty() {
+        ensure_safe_dir_tree(&target_dir, &leaf_dirs)?;
     }
 
-    for dir in distinct_dirs {
-        std::fs::create_dir_all(dir)?;
-    }
-
-    let operation_id = format!("unzip-{}", fastrand::u64(..));
-    let mut reporter = ProgressReporter::new(
-        operation_id,
-        archive_stem.clone(),
+    let op_id = operation_id
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("unzip-{}", fastrand::u64(..)));
+    let progress = SharedProgress::new(
+        op_id,
+        archive_stem,
         total_bytes,
         total_files,
         progress_tx,
     );
 
-    reporter.send_immediate(OperationStage::Extracting, 0, 0, None);
+    progress.send_immediate(OperationStage::Extracting, None);
 
-    let file_descriptors: Vec<_> = descriptors.into_iter().filter(|d| !d.is_dir).collect();
-    let mut bytes_extracted = 0u64;
-    let mut files_extracted = 0usize;
-    let keep_mtime = options.keep_mtime;
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut file_descriptors: Vec<_> = descriptors.into_iter().filter(|d| !d.is_dir).collect();
+    file_descriptors.sort_unstable_by_key(|d| d.header_start);
 
-    for desc in &file_descriptors {
-        if let Some(token) = cancellation {
-            token.check_cancelled()?;
-        }
-
-        let base_out_path = target_dir.join(&desc.enclosed_path);
-        let (out_file, out_path) = create_collision_safe_file(&base_out_path)?;
-        let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
-
-        let current_file = desc.enclosed_path.to_string_lossy().into_owned();
-        let mut entry = zip.by_index(desc.index)?;
-        loop {
-            if let Some(token) = cancellation {
-                token.check_cancelled()?;
+    if !file_descriptors.is_empty() {
+        let ctx = ExtractContext {
+            archive_path: &archive_path,
+            metadata: &metadata,
+            target_dir: &target_dir,
+            keep_mtime,
+            cancellation,
+            progress: &progress,
+        };
+        let single_threaded = options.max_threads == Some(1) || file_descriptors.len() == 1;
+        if single_threaded {
+            let mut state = WorkerState::new();
+            for desc in &file_descriptors {
+                extract_one_file(&ctx, desc, &mut state)?;
             }
+        } else {
+            let desired_threads = match options.max_threads {
+                Some(n) if n > 1 => n,
+                _ => std::thread::available_parallelism()
+                    .map(|n| n.get().min(8))
+                    .unwrap_or(4),
+            };
+            let thread_count = desired_threads.min(file_descriptors.len()).max(1);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(thread_count)
+                .build()
+                .map_err(|e| ArchiveError::Other(format!("Failed to build extraction pool: {e}")))?;
 
-            let n = entry.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-            bytes_extracted += n as u64;
-            reporter.send_throttled(
-                OperationStage::Extracting,
-                bytes_extracted,
-                files_extracted,
-                Some(current_file.clone()),
-            );
+            pool.install(|| {
+                file_descriptors
+                    .par_iter()
+                    .try_for_each_init(WorkerState::new, |state, desc| {
+                        extract_one_file(&ctx, desc, state)
+                    })
+            })?;
         }
-        writer.flush()?;
-        drop(writer);
-
-        if keep_mtime {
-            if let Some(mtime) = desc.mtime {
-                let _ = filetime::set_file_mtime(&out_path, mtime);
-            }
-        }
-
-        files_extracted += 1;
-        reporter.send_throttled(
-            OperationStage::Extracting,
-            bytes_extracted,
-            files_extracted,
-            Some(current_file),
-        );
     }
 
-    // Explicitly drop zip reader to release file locks on Windows
-    drop(zip);
-
-    let final_bytes = bytes_extracted;
-    let final_files = files_extracted;
+    let final_bytes = progress.bytes_processed();
+    let final_files = progress.files_processed();
 
     let mut warnings = Vec::new();
 
     if options.delete_original {
-        reporter.send_immediate(OperationStage::CleaningUp, final_bytes, final_files, None);
+        progress.send_immediate(OperationStage::CleaningUp, None);
         if let Err(e) = safe_delete_file(&archive_path, 5, Duration::from_millis(150)) {
             let warn = ArchiveWarning::DeletionFailed {
                 path: archive_path.clone(),
@@ -310,7 +823,7 @@ pub fn extract_archive(
         }
     }
 
-    reporter.send_immediate(OperationStage::Completed, final_bytes, final_files, None);
+    progress.send_immediate(OperationStage::Completed, None);
 
     Ok(ExtractResult {
         output_dir: strip_extended_prefix(&target_dir),
@@ -327,6 +840,8 @@ mod tests {
     use super::*;
     use crate::zip::{create_archive, ZipOptions};
     use tempfile::tempdir;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
 
     #[test]
     fn test_extract_archive_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
@@ -352,6 +867,288 @@ mod tests {
         assert!(extracted_file.exists());
         let content = std::fs::read(&extracted_file)?;
         assert_eq!(content, b"Uncompressed file data");
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_stored_extraction() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let zip_path = dir.path().join("stored_parallel.zip");
+
+        let large_payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut expected = Vec::new();
+
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+            writer.start_file("empty.txt", opts)?;
+            expected.push(("empty.txt".to_string(), Vec::new()));
+
+            writer.start_file("large.bin", opts)?;
+            writer.write_all(&large_payload)?;
+            expected.push(("large.bin".to_string(), large_payload.clone()));
+
+            for i in 0..24 {
+                let name = format!("nested/dir_{}/file_{}.txt", i % 4, i);
+                let data = format!("stored payload #{i}").into_bytes();
+                writer.start_file(&name, opts)?;
+                writer.write_all(&data)?;
+                expected.push((name, data));
+            }
+            writer.finish()?;
+        }
+
+        let (inspected_bytes, inspected_files) = inspect_zip(&zip_path)?;
+        assert_eq!(inspected_files, expected.len());
+        let expected_total_bytes: u64 = expected.iter().map(|(_, d)| d.len() as u64).sum();
+        assert_eq!(inspected_bytes, expected_total_bytes);
+
+        let dest_dir = dir.path().join("out");
+        let unzip_opts = UnzipOptions {
+            keep_top_dir: false,
+            destination_dir: Some(dest_dir.clone()),
+            max_threads: Some(4),
+            ..Default::default()
+        };
+
+        let res = extract_archive_with_id(&zip_path, &unzip_opts, None, None, Some("op-stored"))?;
+        assert_eq!(res.files_extracted, expected.len());
+        assert_eq!(res.total_files, expected.len());
+        assert_eq!(res.bytes_extracted, expected_total_bytes);
+
+        for (rel, data) in expected {
+            let extracted = std::fs::read(dest_dir.join(rel))?;
+            assert_eq!(extracted, data);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_deflate_extraction_with_keep_mtime() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let zip_path = dir.path().join("deflate_mtime.zip");
+        let zip_dt = DateTime::from_date_and_time(2023, 7, 14, 15, 30, 20)?;
+        let expected_sys_time = zip_datetime_to_system_time(zip_dt).expect("valid datetime");
+
+        let mut expected = Vec::new();
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(zip_dt);
+
+            for i in 0..16 {
+                let name = format!("sub/compressed_{i}.txt");
+                let data = format!("highly compressible repeated text #{i} ").repeat(200).into_bytes();
+                writer.start_file(&name, opts)?;
+                writer.write_all(&data)?;
+                expected.push((name, data));
+            }
+            writer.finish()?;
+        }
+
+        let dest_dir = dir.path().join("out_deflate");
+        let unzip_opts = UnzipOptions {
+            keep_top_dir: false,
+            destination_dir: Some(dest_dir.clone()),
+            keep_mtime: true,
+            max_threads: Some(4),
+            ..Default::default()
+        };
+
+        let res = extract_archive(&zip_path, &unzip_opts, None, None)?;
+        assert_eq!(res.files_extracted, expected.len());
+
+        for (rel, data) in expected {
+            let out_path = dest_dir.join(rel);
+            assert_eq!(std::fs::read(&out_path)?, data);
+            let modified = std::fs::metadata(&out_path)?.modified()?;
+            let diff = if modified >= expected_sys_time {
+                modified.duration_since(expected_sys_time)?
+            } else {
+                expected_sys_time.duration_since(modified)?
+            };
+            assert!(
+                diff <= Duration::from_secs(2),
+                "Expected mtime within 2s MS-DOS precision, got diff {:?}",
+                diff
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_concurrent_collision_handling() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let zip_path = dir.path().join("collisions.zip");
+
+        let variants = [
+            ("dup.txt", b"payload-0".as_slice()),
+            ("./dup.txt", b"payload-1".as_slice()),
+            ("a/../dup.txt", b"payload-2".as_slice()),
+            ("././dup.txt", b"payload-3".as_slice()),
+        ];
+
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, data) in variants {
+                writer.start_file(name, opts)?;
+                writer.write_all(data)?;
+            }
+            writer.finish()?;
+        }
+
+        let dest_dir = dir.path().join("collision_out");
+        std::fs::create_dir(&dest_dir)?;
+        std::fs::write(dest_dir.join("dup.txt"), b"pre-existing")?;
+
+        let unzip_opts = UnzipOptions {
+            keep_top_dir: false,
+            destination_dir: Some(dest_dir.clone()),
+            max_threads: Some(4),
+            ..Default::default()
+        };
+
+        let res = extract_archive(&zip_path, &unzip_opts, None, None)?;
+        assert_eq!(res.files_extracted, 4);
+
+        let mut contents: Vec<Vec<u8>> = Vec::new();
+        for name in [
+            "dup.txt",
+            "dup (1).txt",
+            "dup (2).txt",
+            "dup (3).txt",
+            "dup (4).txt",
+        ] {
+            let p = dest_dir.join(name);
+            assert!(p.exists(), "Expected collision-safe file {:?} to exist", p);
+            contents.push(std::fs::read(p)?);
+        }
+
+        for expected_data in [
+            b"pre-existing".as_slice(),
+            b"payload-0".as_slice(),
+            b"payload-1".as_slice(),
+            b"payload-2".as_slice(),
+            b"payload-3".as_slice(),
+        ] {
+            assert!(
+                contents.iter().any(|c| c.as_slice() == expected_data),
+                "Missing payload {:?}",
+                String::from_utf8_lossy(expected_data)
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_stored_crc32_mismatch_detected() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let zip_path = dir.path().join("corrupt.zip");
+        let marker = b"UNIQUE_STORED_PAYLOAD_TO_CORRUPT";
+
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("corrupt.bin", opts)?;
+            writer.write_all(marker)?;
+            writer.finish()?;
+        }
+
+        // Flip one byte inside the stored payload without altering headers.
+        let mut raw = std::fs::read(&zip_path)?;
+        let pos = raw
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("marker present in stored zip");
+        raw[pos] ^= 0xFF;
+        std::fs::write(&zip_path, &raw)?;
+
+        let dest_dir = dir.path().join("corrupt_out");
+        let unzip_opts = UnzipOptions {
+            keep_top_dir: false,
+            destination_dir: Some(dest_dir.clone()),
+            max_threads: Some(2),
+            ..Default::default()
+        };
+
+        let err = extract_archive(&zip_path, &unzip_opts, None, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CRC32 mismatch"),
+            "Expected CRC32 mismatch error, got: {msg}"
+        );
+        assert!(
+            !dest_dir.join("corrupt.bin").exists(),
+            "Corrupted partial file should be cleaned up"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_mid_stream_cancellation() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let zip_path = dir.path().join("cancel.zip");
+
+        let chunk = vec![0xABu8; 512 * 1024];
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for i in 0..40 {
+                writer.start_file(format!("part_{i:02}.bin"), opts)?;
+                writer.write_all(&chunk)?;
+            }
+            writer.finish()?;
+        }
+
+        let dest_dir = dir.path().join("cancel_out");
+        let unzip_opts = UnzipOptions {
+            keep_top_dir: false,
+            destination_dir: Some(dest_dir),
+            max_threads: Some(1),
+            ..Default::default()
+        };
+
+        let token = CancellationToken::new();
+        let token_clone = token.clone();
+        let (tx, rx) = crossbeam_channel::unbounded();
+
+        let zip_path_clone = zip_path.clone();
+        let handle = std::thread::spawn(move || {
+            extract_archive(&zip_path_clone, &unzip_opts, Some(&token_clone), Some(tx))
+        });
+
+        // Wait for extraction to start, then cancel while streaming chunks/entries.
+        for update in rx {
+            if update.stage == OperationStage::Extracting
+                && (update.bytes_processed > 0 || update.files_processed > 0)
+            {
+                token.cancel();
+                break;
+            }
+            if update.stage == OperationStage::Extracting {
+                // Fallback if all updates complete within first 40ms window: cancel immediately
+                // after the initial Extracting event plus a tiny yield.
+                std::thread::sleep(Duration::from_millis(2));
+                token.cancel();
+                break;
+            }
+        }
+
+        let res = handle.join().expect("extract thread panicked");
+        assert!(
+            matches!(res, Err(ArchiveError::Cancelled)),
+            "Expected Err(ArchiveError::Cancelled), got {:?}",
+            res
+        );
         Ok(())
     }
 }

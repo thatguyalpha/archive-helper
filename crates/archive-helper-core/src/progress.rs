@@ -1,5 +1,5 @@
 use crate::error::ArchiveError;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -155,6 +155,11 @@ impl ProgressReporter {
         }
     }
 
+    /// Returns true if the configured throttle interval has elapsed since the last report.
+    pub fn should_report(&self) -> bool {
+        self.last_report.elapsed() >= self.report_interval
+    }
+
     /// Sends a progress report only if the configured throttle duration (e.g. 40ms) has elapsed.
     pub fn send_throttled(
         &mut self,
@@ -163,8 +168,287 @@ impl ProgressReporter {
         files_processed: usize,
         current_file: Option<String>,
     ) {
-        if self.last_report.elapsed() >= self.report_interval {
+        if self.should_report() {
             self.send_immediate(stage, bytes_processed, files_processed, current_file);
         }
+    }
+
+    /// Sends a throttled progress report, invoking `current_file_fn` only when a report is actually emitted.
+    pub fn send_throttled_lazy<F>(
+        &mut self,
+        stage: OperationStage,
+        bytes_processed: u64,
+        files_processed: usize,
+        current_file_fn: F,
+    ) where
+        F: FnOnce() -> Option<String>,
+    {
+        if self.should_report() {
+            let current_file = if self.sender.is_some() {
+                current_file_fn()
+            } else {
+                None
+            };
+            self.send_immediate(stage, bytes_processed, files_processed, current_file);
+        }
+    }
+}
+
+/// Lock-free, low-contention progress reporter for parallel worker threads.
+///
+/// Uses relaxed atomics for byte and file counters and a CAS-guarded millisecond
+/// timestamp throttle so worker threads do not allocate `current_file` strings or
+/// contend on channels when updates are throttled.
+pub struct SharedProgress {
+    operation_id: String,
+    item_name: String,
+    total_bytes: u64,
+    total_files: usize,
+    start: Instant,
+    report_interval_ms: u64,
+    bytes_processed: AtomicU64,
+    files_processed: AtomicUsize,
+    last_report_ms: AtomicU64,
+    last_bytes: AtomicU64,
+    sender: Option<crossbeam_channel::Sender<ProgressUpdate>>,
+}
+
+impl SharedProgress {
+    /// Creates a new lock-free shared reporter with a default 40ms (~25 Hz) throttle interval.
+    pub fn new(
+        operation_id: String,
+        item_name: String,
+        total_bytes: u64,
+        total_files: usize,
+        sender: Option<crossbeam_channel::Sender<ProgressUpdate>>,
+    ) -> Self {
+        Self {
+            operation_id,
+            item_name,
+            total_bytes,
+            total_files,
+            start: Instant::now() - Duration::from_millis(100),
+            report_interval_ms: 40,
+            bytes_processed: AtomicU64::new(0),
+            files_processed: AtomicUsize::new(0),
+            last_report_ms: AtomicU64::new(0),
+            last_bytes: AtomicU64::new(0),
+            sender,
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    /// Atomically adds `bytes` to the processed counter and returns the updated total.
+    #[inline]
+    pub fn add_bytes(&self, bytes: u64) -> u64 {
+        self.bytes_processed.fetch_add(bytes, Ordering::Relaxed) + bytes
+    }
+
+    /// Atomically increments the completed file counter and returns the updated total.
+    #[inline]
+    pub fn inc_files(&self) -> usize {
+        self.files_processed.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Returns the total bytes processed so far.
+    #[inline]
+    pub fn bytes_processed(&self) -> u64 {
+        self.bytes_processed.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total files processed so far.
+    #[inline]
+    pub fn files_processed(&self) -> usize {
+        self.files_processed.load(Ordering::Relaxed)
+    }
+
+    /// Returns true if a channel is attached and the throttle interval has elapsed.
+    #[inline]
+    pub fn should_report(&self) -> bool {
+        if self.sender.is_none() {
+            return false;
+        }
+        let now_ms = self.elapsed_ms();
+        let prev_ms = self.last_report_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(prev_ms) >= self.report_interval_ms
+    }
+
+    /// Sends a progress update immediately without checking the throttle interval.
+    pub fn send_immediate(&self, stage: OperationStage, current_file: Option<String>) {
+        let now_ms = self.elapsed_ms();
+        let prev_ms = self.last_report_ms.swap(now_ms, Ordering::AcqRel);
+        let bytes = self.bytes_processed.load(Ordering::Relaxed);
+        let files = self.files_processed.load(Ordering::Relaxed);
+        let prev_bytes = self.last_bytes.swap(bytes, Ordering::Relaxed);
+
+        let elapsed_secs = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
+        let bytes_delta = bytes.saturating_sub(prev_bytes);
+        let bytes_per_sec = if elapsed_secs > 0.001 {
+            bytes_delta as f64 / elapsed_secs
+        } else {
+            0.0
+        };
+
+        if let Some(ref tx) = self.sender {
+            let _ = tx.send(ProgressUpdate {
+                operation_id: self.operation_id.clone(),
+                item_name: self.item_name.clone(),
+                stage,
+                bytes_processed: bytes,
+                total_bytes: self.total_bytes,
+                files_processed: files,
+                total_files: self.total_files,
+                current_file,
+                bytes_per_sec,
+            });
+        }
+    }
+
+    /// Attempts to emit a throttled update across concurrent workers without blocking.
+    /// Only the single thread winning the CAS invokes `current_file_fn`.
+    #[inline]
+    pub fn report_throttled_lazy<F>(&self, stage: OperationStage, current_file_fn: F)
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        let Some(ref tx) = self.sender else {
+            return;
+        };
+
+        let now_ms = self.elapsed_ms();
+        let prev_ms = self.last_report_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev_ms) < self.report_interval_ms {
+            return;
+        }
+
+        if self
+            .last_report_ms
+            .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+
+        let bytes = self.bytes_processed.load(Ordering::Relaxed);
+        let files = self.files_processed.load(Ordering::Relaxed);
+        let prev_bytes = self.last_bytes.swap(bytes, Ordering::Relaxed);
+
+        let elapsed_secs = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
+        let bytes_delta = bytes.saturating_sub(prev_bytes);
+        let bytes_per_sec = if elapsed_secs > 0.001 {
+            bytes_delta as f64 / elapsed_secs
+        } else {
+            0.0
+        };
+
+        let _ = tx.send(ProgressUpdate {
+            operation_id: self.operation_id.clone(),
+            item_name: self.item_name.clone(),
+            stage,
+            bytes_processed: bytes,
+            total_bytes: self.total_bytes,
+            files_processed: files,
+            total_files: self.total_files,
+            current_file: current_file_fn(),
+            bytes_per_sec,
+        });
+    }
+
+    /// Adds `bytes` and emits a throttled progress update lazily if the interval has elapsed.
+    #[inline]
+    pub fn add_bytes_and_report_lazy<F>(&self, bytes: u64, stage: OperationStage, current_file_fn: F)
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        self.add_bytes(bytes);
+        self.report_throttled_lazy(stage, current_file_fn);
+    }
+
+    /// Increments completed file count and emits a throttled progress update lazily if elapsed.
+    #[inline]
+    pub fn inc_files_and_report_lazy<F>(&self, stage: OperationStage, current_file_fn: F)
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        self.inc_files();
+        self.report_throttled_lazy(stage, current_file_fn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_progress_reporter_lazy_skips_alloc_when_throttled() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut reporter = ProgressReporter::new(
+            "op-1".to_string(),
+            "item".to_string(),
+            1000,
+            10,
+            Some(tx),
+        );
+
+        // Initial report should fire immediately because last_report starts 100ms in the past
+        assert!(reporter.should_report());
+        reporter.send_immediate(OperationStage::Extracting, 100, 1, None);
+        assert!(!reporter.should_report());
+
+        let called = AtomicBool::new(false);
+        reporter.send_throttled_lazy(OperationStage::Extracting, 200, 2, || {
+            called.store(true, Ordering::SeqCst);
+            Some("should_not_run.txt".to_string())
+        });
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn test_shared_progress_lazy_throttle_and_totals() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let shared = SharedProgress::new(
+            "op-2".to_string(),
+            "archive".to_string(),
+            1000,
+            4,
+            Some(tx),
+        );
+
+        shared.send_immediate(OperationStage::Extracting, None);
+        assert!(!shared.should_report());
+
+        let called = AtomicBool::new(false);
+        shared.add_bytes_and_report_lazy(250, OperationStage::Extracting, || {
+            called.store(true, Ordering::SeqCst);
+            Some("skipped.txt".to_string())
+        });
+        shared.inc_files_and_report_lazy(OperationStage::Extracting, || {
+            called.store(true, Ordering::SeqCst);
+            Some("skipped.txt".to_string())
+        });
+
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(shared.bytes_processed(), 250);
+        assert_eq!(shared.files_processed(), 1);
+
+        std::thread::sleep(Duration::from_millis(50));
+        shared.add_bytes_and_report_lazy(250, OperationStage::Extracting, || {
+            called.store(true, Ordering::SeqCst);
+            Some("emitted.txt".to_string())
+        });
+        assert!(called.load(Ordering::SeqCst));
+
+        shared.send_immediate(OperationStage::Completed, None);
+        let updates: Vec<_> = rx.try_iter().collect();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[1].current_file.as_deref(), Some("emitted.txt"));
+        assert_eq!(updates[1].bytes_processed, 500);
+        assert_eq!(updates[2].stage, OperationStage::Completed);
+        assert_eq!(updates[2].files_processed, 1);
     }
 }
