@@ -76,6 +76,7 @@ const popupQueue = document.getElementById('popupQueue');
 const queueItemsList = document.getElementById('queueItemsList');
 const btnFollow = document.getElementById('btnFollow');
 const txtFollow = document.getElementById('txtFollow');
+const txtQueueCount = document.getElementById('txtQueueCount');
 
 const singleZipModal = document.getElementById('singleZipModal');
 const inputZipName = document.getElementById('inputZipName');
@@ -89,10 +90,17 @@ const QUEUE_OUTER_CIRC = 55.92; // 2 * PI * 8.9
 const QUEUE_INNER_CIRC = 42.72; // 2 * PI * 6.8
 
 let queueItems = [];
+let queueMap = new Map();
 let popupCloseTimeout = null;
 let isQueuePinned = false;
 let grandTotalBytes = 0;
 let grandTotalFiles = 0;
+let processedBytesAll = 0;
+let processedFilesAll = 0;
+let completedItemsCount = 0;
+let progressRafId = null;
+let lastProgressTotalBytes = 0;
+let lastProgressTotalFiles = 0;
 let isFollowEnabled = true;
 let lastScrollTime = 0;
 
@@ -303,7 +311,7 @@ async function executeZip(paths, singleName) {
   isOperationRunning = true;
   const isZip = true;
   queueItems = singleName
-    ? [{ id: 'item_0', path: singleName, name: `${singleName}.zip`, bytes_processed: 0, total_bytes: 0, files_processed: 0, total_files: 0, completed: false, isZip }]
+    ? [{ id: 'single', path: singleName, name: `${singleName}.zip`, bytes_processed: 0, total_bytes: 0, files_processed: 0, total_files: 0, completed: false, isZip }]
     : paths.map((p, idx) => ({
         id: `item_${idx}`,
         path: p,
@@ -452,14 +460,16 @@ document.addEventListener('click', (e) => {
 
 function renderQueue() {
   queueItemsList.innerHTML = '';
+  queueMap.clear();
   if (queueItems.length === 0) {
     queueItemsList.innerHTML = '<div class="queue-empty-msg">No active operations in queue</div>';
-    const txtQueueCount = document.getElementById('txtQueueCount');
     if (txtQueueCount) {
       txtQueueCount.textContent = '0 items';
     }
     return;
   }
+  const isBinary = currentSettings.UseBinaryUnits ?? true;
+  const fragment = document.createDocumentFragment();
   queueItems.forEach(item => {
     const el = document.createElement('div');
     el.className = 'queue-item';
@@ -479,33 +489,46 @@ function renderQueue() {
           </svg>
         </div>
       </div>
-      <div class="queue-item-name">${item.name}</div>
+      <div class="queue-item-name"></div>
       <div class="queue-item-stats">
-        <span class="q-bytes-text">${item.total_bytes > 0 ? formatBytes(item.total_bytes, currentSettings.UseBinaryUnits ?? true) : ''}</span>
+        <span class="q-bytes-text">${item.total_bytes > 0 ? formatBytes(item.total_bytes, isBinary) : ''}</span>
         <span class="q-files-text">${item.total_files > 0 ? `(${item.total_files})` : ''}</span>
       </div>
     `;
-    queueItemsList.appendChild(el);
+    const itemNameEl = el.querySelector('.queue-item-name');
+    if (itemNameEl) itemNameEl.textContent = item.name;
+    item.el = el;
+    item.arcBytes = el.querySelector('.q-arc-bytes');
+    item.arcFiles = el.querySelector('.q-arc-files');
+    item.badge = el.querySelector('.q-badge-completed');
+    item.badgeCircle = el.querySelector('.q-badge-circle');
+    item.badgeIcon = el.querySelector('.q-badge-icon');
+    item.ringSvg = el.querySelector('.q-ring-svg');
+    item.txtBytes = el.querySelector('.q-bytes-text');
+    item.txtFiles = el.querySelector('.q-files-text');
+    queueMap.set(item.id, item);
+    fragment.appendChild(el);
   });
-  const txtQueueCount = document.getElementById('txtQueueCount');
+  queueItemsList.appendChild(fragment);
   if (txtQueueCount) {
     txtQueueCount.textContent = `${queueItems.length} items`;
   }
 }
 
 function updateQueueItemElement(item) {
-  const el = document.getElementById(`qItem_${item.id}`);
-  if (!el) return;
+  if (!item || !item.el) return;
   const isBinary = currentSettings.UseBinaryUnits ?? true;
 
-  const arcBytes = el.querySelector('.q-arc-bytes');
-  const arcFiles = el.querySelector('.q-arc-files');
-  const badge = el.querySelector('.q-badge-completed');
-  const badgeCircle = el.querySelector('.q-badge-circle');
-  const badgeIcon = el.querySelector('.q-badge-icon');
-  const ringSvg = el.querySelector('.q-ring-svg');
-  const txtBytes = el.querySelector('.q-bytes-text');
-  const txtFiles = el.querySelector('.q-files-text');
+  const {
+    arcBytes: itemArcBytes,
+    arcFiles: itemArcFiles,
+    badge,
+    badgeCircle,
+    badgeIcon,
+    ringSvg,
+    txtBytes,
+    txtFiles,
+  } = item;
 
   if (item.completed) {
     if (ringSvg) ringSvg.style.display = 'none';
@@ -532,8 +555,8 @@ function updateQueueItemElement(item) {
     if (badge) badge.style.display = 'none';
     const bRatio = item.total_bytes > 0 ? item.bytes_processed / item.total_bytes : 0;
     const fRatio = item.total_files > 0 ? item.files_processed / item.total_files : 0;
-    if (arcBytes) arcBytes.style.strokeDashoffset = QUEUE_OUTER_CIRC * (1 - Math.min(Math.max(bRatio, 0), 1));
-    if (arcFiles) arcFiles.style.strokeDashoffset = QUEUE_INNER_CIRC * (1 - Math.min(Math.max(fRatio, 0), 1));
+    if (itemArcBytes) itemArcBytes.style.strokeDashoffset = QUEUE_OUTER_CIRC * (1 - Math.min(Math.max(bRatio, 0), 1));
+    if (itemArcFiles) itemArcFiles.style.strokeDashoffset = QUEUE_INNER_CIRC * (1 - Math.min(Math.max(fRatio, 0), 1));
     if (txtBytes) {
       txtBytes.textContent = item.total_bytes > 0
         ? `${formatBytes(item.bytes_processed, isBinary)} / ${formatBytes(item.total_bytes, isBinary)}`
@@ -585,7 +608,7 @@ function triggerAutoScroll(forceTeleport = false) {
   const targetItem = queueItems[middleIdx];
   if (!targetItem) return;
 
-  const targetEl = document.getElementById(`qItem_${targetItem.id}`);
+  const targetEl = targetItem.el;
   if (!targetEl) return;
 
   const viewportHeight = queueItemsList.clientHeight;
@@ -613,7 +636,56 @@ function triggerAutoScroll(forceTeleport = false) {
   }
 }
 
+function cancelPendingProgressRaf() {
+  if (progressRafId !== null) {
+    cancelAnimationFrame(progressRafId);
+    progressRafId = null;
+  }
+}
+
+function flushGlobalProgressUI() {
+  progressRafId = null;
+  if (!isOperationRunning) return;
+
+  const isBinary = currentSettings.UseBinaryUnits ?? true;
+  const effectiveTotalBytes = grandTotalBytes > 0 ? grandTotalBytes : (lastProgressTotalBytes > 0 ? lastProgressTotalBytes : 1);
+  const effectiveTotalFiles = grandTotalFiles > 0 ? grandTotalFiles : (lastProgressTotalFiles > 0 ? lastProgressTotalFiles : 1);
+
+  const byteRatio = Math.min(Math.max(processedBytesAll / effectiveTotalBytes, 0), 1);
+  const fileRatio = Math.min(Math.max(processedFilesAll / effectiveTotalFiles, 0), 1);
+
+  arcBytes.style.strokeDashoffset = OUTER_CIRCUMFERENCE * (1 - byteRatio);
+  arcFiles.style.strokeDashoffset = INNER_CIRCUMFERENCE * (1 - fileRatio);
+
+  txtCounter.textContent = `${completedItemsCount}/${queueItems.length}`;
+  if (grandTotalBytes > 0) {
+    txtSummaryBytes.textContent = `${formatBytes(processedBytesAll, isBinary)} / ${formatBytes(grandTotalBytes, isBinary)}`;
+  } else {
+    txtSummaryBytes.textContent = '';
+  }
+  if (grandTotalFiles > 0) {
+    txtSummaryFiles.textContent = `(${processedFilesAll}/${grandTotalFiles})`;
+  } else {
+    txtSummaryFiles.textContent = '';
+  }
+  panelSummary.style.display = 'flex';
+
+  triggerAutoScroll(false);
+}
+
+function scheduleGlobalProgressUpdate() {
+  if (progressRafId === null) {
+    progressRafId = requestAnimationFrame(flushGlobalProgressUI);
+  }
+}
+
 function resetProgress(isZip) {
+  cancelPendingProgressRaf();
+  processedBytesAll = 0;
+  processedFilesAll = 0;
+  completedItemsCount = 0;
+  lastProgressTotalBytes = 0;
+  lastProgressTotalFiles = 0;
   badgeCompleted.style.opacity = '0';
   badgeCompleted.style.pointerEvents = 'none';
   progressArcsGroup.style.opacity = '1';
@@ -666,31 +738,36 @@ listen('op-init', (e) => {
 
 listen('item-completed', (e) => {
   const p = e.payload;
-  const item = queueItems.find(q => q.id === p.id);
+  const item = queueMap.get(p.id) || queueItems.find(q => q.id === p.id);
   if (item) {
-    item.completed = true;
+    if (!item.completed) {
+      item.completed = true;
+      completedItemsCount++;
+    }
     item.success = p.success;
     if (p.success) {
       if (item.total_bytes === 0) item.total_bytes = p.bytes;
       if (item.total_files === 0) item.total_files = p.files;
+      processedBytesAll += (item.total_bytes - item.bytes_processed);
+      processedFilesAll += (item.total_files - item.files_processed);
       item.bytes_processed = item.total_bytes;
       item.files_processed = item.total_files;
     }
     updateQueueItemElement(item);
-    triggerAutoScroll(false);
+    scheduleGlobalProgressUpdate();
   }
 });
 
 listen('op-progress', (e) => {
   const p = e.payload;
-  const isBinary = currentSettings.UseBinaryUnits ?? true;
 
-  const targetName = p.current_item_name || '';
-  let qItem = queueItems.find(q =>
-    q.name === targetName ||
-    (targetName && (q.name.startsWith(targetName) || targetName.startsWith(q.name))) ||
-    (targetName && q.path.includes(targetName))
-  );
+  let qItem = p.id ? queueMap.get(p.id) : undefined;
+  if (!qItem) {
+    const targetName = p.current_item_name || '';
+    if (targetName) {
+      qItem = queueItems.find(q => q.name === targetName);
+    }
+  }
   if (!qItem && queueItems[p.item_index]) {
     qItem = queueItems[p.item_index];
   }
@@ -698,51 +775,28 @@ listen('op-progress', (e) => {
     qItem = queueItems[0];
   }
 
+  if (qItem && qItem.completed) {
+    return;
+  }
+
+  if (p.total_bytes > 0) lastProgressTotalBytes = p.total_bytes;
+  if (p.total_files > 0) lastProgressTotalFiles = p.total_files;
+
   if (qItem) {
     if (qItem.total_bytes === 0 && p.total_bytes > 0) qItem.total_bytes = p.total_bytes;
     if (qItem.total_files === 0 && p.total_files > 0) qItem.total_files = p.total_files;
+    processedBytesAll += (p.bytes_processed - qItem.bytes_processed);
+    processedFilesAll += (p.files_processed - qItem.files_processed);
     qItem.bytes_processed = p.bytes_processed;
     qItem.files_processed = p.files_processed;
     updateQueueItemElement(qItem);
-    triggerAutoScroll(false);
   }
 
-  let processedBytesAll = 0;
-  let processedFilesAll = 0;
-  let completedCount = 0;
-
-  for (const item of queueItems) {
-    processedBytesAll += item.bytes_processed;
-    processedFilesAll += item.files_processed;
-    if (item.completed) {
-      completedCount++;
-    }
-  }
-
-  const effectiveTotalBytes = grandTotalBytes > 0 ? grandTotalBytes : (p.total_bytes > 0 ? p.total_bytes : 1);
-  const effectiveTotalFiles = grandTotalFiles > 0 ? grandTotalFiles : (p.total_files > 0 ? p.total_files : 1);
-
-  const byteRatio = Math.min(Math.max(processedBytesAll / effectiveTotalBytes, 0), 1);
-  const fileRatio = Math.min(Math.max(processedFilesAll / effectiveTotalFiles, 0), 1);
-
-  arcBytes.style.strokeDashoffset = OUTER_CIRCUMFERENCE * (1 - byteRatio);
-  arcFiles.style.strokeDashoffset = INNER_CIRCUMFERENCE * (1 - fileRatio);
-
-  txtCounter.textContent = `${completedCount}/${queueItems.length}`;
-  if (grandTotalBytes > 0) {
-    txtSummaryBytes.textContent = `${formatBytes(processedBytesAll, isBinary)} / ${formatBytes(grandTotalBytes, isBinary)}`;
-  } else {
-    txtSummaryBytes.textContent = '';
-  }
-  if (grandTotalFiles > 0) {
-    txtSummaryFiles.textContent = `(${processedFilesAll}/${grandTotalFiles})`;
-  } else {
-    txtSummaryFiles.textContent = '';
-  }
-  panelSummary.style.display = 'flex';
+  scheduleGlobalProgressUpdate();
 });
 
 listen('op-completed', (e) => {
+  cancelPendingProgressRaf();
   isOperationRunning = false;
   const res = e.payload;
   const isBinary = currentSettings.UseBinaryUnits ?? true;
@@ -763,9 +817,16 @@ listen('op-completed', (e) => {
     queueItems.forEach(q => {
       if (!q.completed) {
         q.completed = true;
+        completedItemsCount++;
         if (q.success === null) q.success = true;
-        if (q.total_bytes > 0) q.bytes_processed = q.total_bytes;
-        if (q.total_files > 0) q.files_processed = q.total_files;
+        if (q.total_bytes > 0) {
+          processedBytesAll += (q.total_bytes - q.bytes_processed);
+          q.bytes_processed = q.total_bytes;
+        }
+        if (q.total_files > 0) {
+          processedFilesAll += (q.total_files - q.files_processed);
+          q.files_processed = q.total_files;
+        }
         updateQueueItemElement(q);
       }
     });
@@ -780,6 +841,14 @@ listen('op-completed', (e) => {
       }
     }, 3500);
   } else {
+    queueItems.forEach(q => {
+      if (!q.completed) {
+        q.completed = true;
+        q.success = false;
+        completedItemsCount++;
+        updateQueueItemElement(q);
+      }
+    });
     txtCounter.textContent = 'Error';
     console.error('Operation failed:', res.error_message);
   }

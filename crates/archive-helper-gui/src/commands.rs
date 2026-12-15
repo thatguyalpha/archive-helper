@@ -3,10 +3,14 @@ use archive_helper_core::batch::{BatchCoordinator, BatchTask, BatchTaskResult};
 use archive_helper_core::extract::UnzipOptions;
 use archive_helper_core::fs::validate_archive_name as core_validate_archive_name;
 use archive_helper_core::progress::{CancellationToken, OperationStage};
-use archive_helper_core::scanner::compute_selection_root;
+use archive_helper_core::scanner::{compute_selection_root, PreScanResult};
 use archive_helper_core::zip::ZipOptions;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,6 +42,7 @@ pub struct ItemCompletedPayload {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProgressPayload {
+    pub id: String,
     pub stage: String,
     pub bytes_processed: u64,
     pub total_bytes: u64,
@@ -79,15 +84,175 @@ fn quick_scan_folder(path: &Path) -> (u64, usize) {
     (0, 0)
 }
 
-fn get_worker_count(fast: bool) -> usize {
-    if !fast {
-        1 // Strictly one-at-a-time for HDDs / normal sequential mode
-    } else {
-        // Automatically scale with CPU threads (up to 8 for optimal NVMe queue saturation)
-        std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4)
+fn scan_zip_source(path: &Path, predict_ext: bool) -> (u64, usize, Option<PreScanResult>) {
+    match archive_helper_core::scan_sources(&[path.to_path_buf()], predict_ext) {
+        Ok(res) => (res.total_bytes, res.total_files, Some(res)),
+        Err(_) => (0, 0, None),
     }
+}
+
+fn parallel_scan_items<T, F>(items: &[String], fast: bool, scan_fn: F) -> Vec<T>
+where
+    T: Send + Clone + Default,
+    F: Fn(&Path) -> T + Sync,
+{
+    if !fast || items.len() <= 1 {
+        return items.iter().map(|p| scan_fn(Path::new(p))).collect();
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4)
+        .min(items.len())
+        .max(1);
+
+    let next_idx = AtomicUsize::new(0);
+    let mut results = vec![T::default(); items.len()];
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    let res = scan_fn(Path::new(&items[idx]));
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                for (idx, res) in local {
+                    results[idx] = res;
+                }
+            }
+        }
+    });
+
+    results
+}
+
+fn compute_concurrency_budget(fast: bool, task_count: usize) -> (usize, usize) {
+    archive_helper_core::recommended_batch_concurrency(fast, task_count)
+}
+
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(40);
+
+enum ProgressPollError {
+    Timeout,
+    Disconnected,
+}
+
+fn operation_stage_str(stage: OperationStage) -> &'static str {
+    match stage {
+        OperationStage::Scanning => "Scanning",
+        OperationStage::Archiving => "Archiving",
+        OperationStage::Extracting => "Extracting",
+        OperationStage::Finalizing => "Finalizing",
+        OperationStage::CleaningUp => "CleaningUp",
+        OperationStage::Completed => "Completed",
+        OperationStage::Failed => "Failed",
+        OperationStage::Cancelled => "Cancelled",
+    }
+}
+
+fn build_progress_payload(
+    progress: archive_helper_core::progress::ProgressUpdate,
+    item_index: usize,
+    total_items: usize,
+) -> ProgressPayload {
+    ProgressPayload {
+        id: progress.operation_id,
+        stage: operation_stage_str(progress.stage).to_string(),
+        bytes_processed: progress.bytes_processed,
+        total_bytes: progress.total_bytes,
+        files_processed: progress.files_processed,
+        total_files: progress.total_files,
+        current_item_name: Some(progress.item_name),
+        current_file_name: progress.current_file,
+        bytes_per_sec: progress.bytes_per_sec,
+        item_index,
+        total_items,
+    }
+}
+
+fn flush_pending_progress<F>(
+    pending: &mut HashMap<String, archive_helper_core::progress::ProgressUpdate>,
+    completed_count: &AtomicUsize,
+    total_items: usize,
+    emit_fn: &mut F,
+) where
+    F: FnMut(ProgressPayload),
+{
+    if pending.is_empty() {
+        return;
+    }
+    let item_index = completed_count.load(Ordering::Relaxed);
+    for (_, progress) in pending.drain() {
+        emit_fn(build_progress_payload(progress, item_index, total_items));
+    }
+}
+
+fn run_progress_forwarder<R, E>(
+    mut recv_next: R,
+    completed_count: &AtomicUsize,
+    total_items: usize,
+    mut emit_fn: E,
+) where
+    R: FnMut(Option<Duration>) -> Result<archive_helper_core::progress::ProgressUpdate, ProgressPollError>,
+    E: FnMut(ProgressPayload),
+{
+    let mut pending: HashMap<String, archive_helper_core::progress::ProgressUpdate> = HashMap::new();
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+
+    loop {
+        if pending.is_empty() {
+            match recv_next(None) {
+                Ok(update) => {
+                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                        let item_index = completed_count.load(Ordering::Relaxed);
+                        emit_fn(build_progress_payload(update, item_index, total_items));
+                        last_emit = Instant::now();
+                    } else {
+                        pending.insert(update.operation_id.clone(), update);
+                    }
+                }
+                Err(ProgressPollError::Timeout) => continue,
+                Err(ProgressPollError::Disconnected) => break,
+            }
+        }
+
+        while !pending.is_empty() {
+            let elapsed = last_emit.elapsed();
+            if elapsed >= PROGRESS_EMIT_INTERVAL {
+                flush_pending_progress(&mut pending, completed_count, total_items, &mut emit_fn);
+                last_emit = Instant::now();
+                break;
+            }
+            let remaining = PROGRESS_EMIT_INTERVAL - elapsed;
+            match recv_next(Some(remaining)) {
+                Ok(update) => {
+                    pending.insert(update.operation_id.clone(), update);
+                }
+                Err(ProgressPollError::Timeout) => {
+                    flush_pending_progress(&mut pending, completed_count, total_items, &mut emit_fn);
+                    last_emit = Instant::now();
+                    break;
+                }
+                Err(ProgressPollError::Disconnected) => {
+                    flush_pending_progress(&mut pending, completed_count, total_items, &mut emit_fn);
+                    return;
+                }
+            }
+        }
+    }
+
+    flush_pending_progress(&mut pending, completed_count, total_items, &mut emit_fn);
 }
 
 /// Natural alphanumeric comparison (e.g. "Pack 2" < "Pack 10", "682489" < "882538")
@@ -260,6 +425,7 @@ pub fn exit_app(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn start_zip_batch(
     app: AppHandle,
@@ -286,52 +452,96 @@ pub async fn start_zip_batch(
         let mut items = items;
         sort_paths_naturally(&mut items);
 
+        let task_count = if single_zip_name.is_some() { 1 } else { items.len() };
+        let (batch_workers, per_job_threads) = compute_concurrency_budget(fast, task_count);
+
         let options = ZipOptions {
             delete_original,
             predict_ext,
             keep_mtime,
             destination_dir: dest_dir,
-            buffer_size: if fast { 2 * 1024 * 1024 } else { 1024 * 1024 },
-            max_threads: if fast { None } else { Some(1) },
+            buffer_size: if fast { 4 * 1024 * 1024 } else { 2 * 1024 * 1024 },
+            max_threads: Some(per_job_threads),
         };
 
-        let init_items: Vec<QueueItemInit> = if let Some(ref custom_name) = single_zip_name {
-            let mut total_b = 0u64;
-            let mut total_f = 0usize;
-            for p in &items {
-                let (b, f) = quick_scan_folder(Path::new(p));
-                total_b += b;
-                total_f += f;
-            }
-            vec![QueueItemInit {
-                id: "single".to_string(),
-                name: format!("{}.zip", custom_name),
-                path: custom_name.clone(),
-                total_bytes: total_b,
-                total_files: total_f,
-            }]
-        } else {
-            items
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let path = PathBuf::from(p);
-                    let name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let (b, f) = quick_scan_folder(&path);
-                    QueueItemInit {
-                        id: format!("item_{}", i),
-                        name,
-                        path: p.clone(),
-                        total_bytes: b,
-                        total_files: f,
-                    }
-                })
-                .collect()
-        };
+        let (init_items, tasks): (Vec<QueueItemInit>, Vec<BatchTask>) =
+            if let Some(custom_name) = single_zip_name {
+                let scanned = parallel_scan_items(&items, fast, quick_scan_folder);
+                let mut total_b = 0u64;
+                let mut total_f = 0usize;
+                for &(b, f) in &scanned {
+                    total_b += b;
+                    total_f += f;
+                }
+                let init = vec![QueueItemInit {
+                    id: "single".to_string(),
+                    name: format!("{}.zip", custom_name),
+                    path: custom_name.clone(),
+                    total_bytes: total_b,
+                    total_files: total_f,
+                }];
+                let tasks = vec![BatchTask::Zip {
+                    id: "single".to_string(),
+                    sources: items.iter().map(PathBuf::from).collect(),
+                    custom_name: Some(custom_name),
+                    options,
+                }];
+                (init, tasks)
+            } else {
+                let scanned =
+                    parallel_scan_items(&items, fast, |p| scan_zip_source(p, predict_ext));
+                let init: Vec<QueueItemInit> = items
+                    .iter()
+                    .zip(scanned.iter())
+                    .enumerate()
+                    .map(|(i, (p, (b, f, _)))| {
+                        let path = Path::new(p);
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        QueueItemInit {
+                            id: format!("item_{}", i),
+                            name,
+                            path: p.clone(),
+                            total_bytes: *b,
+                            total_files: *f,
+                        }
+                    })
+                    .collect();
+
+                let mut weighted: Vec<(u64, BatchTask)> = items
+                    .into_iter()
+                    .zip(scanned)
+                    .enumerate()
+                    .map(|(i, (p, (total_bytes, _, scan_opt)))| {
+                        let id = format!("item_{}", i);
+                        let src = PathBuf::from(p);
+                        let task = match scan_opt {
+                            Some(scan_result) => BatchTask::ZipWithScan {
+                                id,
+                                sources: vec![src],
+                                scan_result,
+                                custom_name: None,
+                                options: options.clone(),
+                            },
+                            None => BatchTask::Zip {
+                                id,
+                                sources: vec![src],
+                                custom_name: None,
+                                options: options.clone(),
+                            },
+                        };
+                        (total_bytes, task)
+                    })
+                    .collect();
+                if fast && weighted.len() > 1 {
+                    weighted.sort_by_key(|a| std::cmp::Reverse(a.0));
+                }
+                let tasks = weighted.into_iter().map(|(_, task)| task).collect();
+                (init, tasks)
+            };
 
         let mut grand_total_bytes = 0u64;
         let mut grand_total_files = 0usize;
@@ -351,65 +561,31 @@ pub async fn start_zip_batch(
             },
         );
 
-        let tasks: Vec<BatchTask> = if let Some(custom_name) = single_zip_name {
-            vec![BatchTask::Zip {
-                id: "single".to_string(),
-                sources: items.iter().map(PathBuf::from).collect(),
-                custom_name: Some(custom_name),
-                options,
-            }]
-        } else {
-            items
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| BatchTask::Zip {
-                    id: format!("item_{}", i),
-                    sources: vec![PathBuf::from(p)],
-                    custom_name: None,
-                    options: options.clone(),
-                })
-                .collect()
-        };
-
         let total_items = tasks.len();
-        let coordinator = BatchCoordinator::new(get_worker_count(fast));
+        let coordinator = BatchCoordinator::new(batch_workers);
         let (progress_rx, result_rx) =
             coordinator.execute_batch(tasks, Some((*cancel_token).clone()));
 
-        let completed_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed_count = Arc::new(AtomicUsize::new(0));
         let completed_count_clone = completed_count.clone();
 
         let app_handle_progress = app_handle.clone();
         let progress_thread = std::thread::spawn(move || {
-            while let Ok(progress) = progress_rx.recv() {
-                let stage_str = match progress.stage {
-                    OperationStage::Scanning => "Scanning",
-                    OperationStage::Archiving => "Archiving",
-                    OperationStage::Extracting => "Extracting",
-                    OperationStage::Finalizing => "Finalizing",
-                    OperationStage::CleaningUp => "CleaningUp",
-                    OperationStage::Completed => "Completed",
-                    OperationStage::Failed => "Failed",
-                    OperationStage::Cancelled => "Cancelled",
-                };
-
-                let _ = app_handle_progress.emit(
-                    "op-progress",
-                    ProgressPayload {
-                        stage: stage_str.to_string(),
-                        bytes_processed: progress.bytes_processed,
-                        total_bytes: progress.total_bytes,
-                        files_processed: progress.files_processed,
-                        total_files: progress.total_files,
-                        current_item_name: Some(progress.item_name),
-                        current_file_name: progress.current_file,
-                        bytes_per_sec: progress.bytes_per_sec,
-                        item_index: completed_count_clone
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        total_items,
+            run_progress_forwarder(
+                |timeout| match timeout {
+                    Some(d) => match progress_rx.recv_timeout(d) {
+                        Ok(u) => Ok(u),
+                        Err(e) if e.is_timeout() => Err(ProgressPollError::Timeout),
+                        Err(_) => Err(ProgressPollError::Disconnected),
                     },
-                );
-            }
+                    None => progress_rx.recv().map_err(|_| ProgressPollError::Disconnected),
+                },
+                &completed_count_clone,
+                total_items,
+                |payload| {
+                    let _ = app_handle_progress.emit("op-progress", payload);
+                },
+            );
         });
 
         let mut total_bytes = 0u64;
@@ -457,16 +633,27 @@ pub async fn start_zip_batch(
 
         let _ = progress_thread.join();
 
+        let cancelled = cancel_token.is_cancelled();
+        let incomplete = items_succeeded < total_items;
+        let success = first_error.is_none() && !cancelled && !incomplete;
+        let error_message = first_error.or_else(|| {
+            if cancelled || incomplete {
+                Some("Operation cancelled".to_string())
+            } else {
+                None
+            }
+        });
+
         let _ = app_handle.emit(
             "op-completed",
             CompletedPayload {
-                success: first_error.is_none(),
+                success,
                 is_zip: true,
                 total_bytes,
                 total_files,
                 items_completed: items_succeeded,
                 total_items,
-                error_message: first_error,
+                error_message,
             },
         );
     });
@@ -474,6 +661,7 @@ pub async fn start_zip_batch(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn start_unzip_batch(
     app: AppHandle,
@@ -499,25 +687,29 @@ pub async fn start_unzip_batch(
         let mut items = items;
         sort_paths_naturally(&mut items);
 
+        let (batch_workers, per_job_threads) = compute_concurrency_budget(fast, items.len());
+
         let options = UnzipOptions {
             delete_original,
             keep_top_dir,
             destination_dir: dest_dir,
             keep_mtime,
-            max_threads: if fast { None } else { Some(1) },
+            max_threads: Some(per_job_threads),
         };
+
+        let scanned = parallel_scan_items(&items, fast, quick_scan_zip);
 
         let init_items: Vec<QueueItemInit> = items
             .iter()
+            .zip(scanned.iter())
             .enumerate()
-            .map(|(i, p)| {
-                let path = PathBuf::from(p);
+            .map(|(i, (p, &(b, f)))| {
+                let path = Path::new(p);
                 let name = path
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
-                let (b, f) = quick_scan_zip(&path);
                 QueueItemInit {
                     id: format!("item_{}", i),
                     name,
@@ -546,55 +738,51 @@ pub async fn start_unzip_batch(
             },
         );
 
-        let tasks: Vec<BatchTask> = items
+        let mut weighted: Vec<(u64, BatchTask)> = items
             .into_iter()
+            .zip(scanned.iter())
             .enumerate()
-            .map(|(i, p)| BatchTask::Unzip {
-                id: format!("item_{}", i),
-                archive_path: PathBuf::from(p),
-                options: options.clone(),
+            .map(|(i, (p, &(total_bytes, _)))| {
+                (
+                    total_bytes,
+                    BatchTask::Unzip {
+                        id: format!("item_{}", i),
+                        archive_path: PathBuf::from(p),
+                        options: options.clone(),
+                    },
+                )
             })
             .collect();
+        if fast && weighted.len() > 1 {
+            weighted.sort_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        let tasks: Vec<BatchTask> = weighted.into_iter().map(|(_, task)| task).collect();
 
         let total_items = tasks.len();
-        let coordinator = BatchCoordinator::new(get_worker_count(fast));
+        let coordinator = BatchCoordinator::new(batch_workers);
         let (progress_rx, result_rx) =
             coordinator.execute_batch(tasks, Some((*cancel_token).clone()));
 
-        let completed_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed_count = Arc::new(AtomicUsize::new(0));
         let completed_count_clone = completed_count.clone();
 
         let app_handle_progress = app_handle.clone();
         let progress_thread = std::thread::spawn(move || {
-            while let Ok(progress) = progress_rx.recv() {
-                let stage_str = match progress.stage {
-                    OperationStage::Scanning => "Scanning",
-                    OperationStage::Archiving => "Archiving",
-                    OperationStage::Extracting => "Extracting",
-                    OperationStage::Finalizing => "Finalizing",
-                    OperationStage::CleaningUp => "CleaningUp",
-                    OperationStage::Completed => "Completed",
-                    OperationStage::Failed => "Failed",
-                    OperationStage::Cancelled => "Cancelled",
-                };
-
-                let _ = app_handle_progress.emit(
-                    "op-progress",
-                    ProgressPayload {
-                        stage: stage_str.to_string(),
-                        bytes_processed: progress.bytes_processed,
-                        total_bytes: progress.total_bytes,
-                        files_processed: progress.files_processed,
-                        total_files: progress.total_files,
-                        current_item_name: Some(progress.item_name),
-                        current_file_name: progress.current_file,
-                        bytes_per_sec: progress.bytes_per_sec,
-                        item_index: completed_count_clone
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        total_items,
+            run_progress_forwarder(
+                |timeout| match timeout {
+                    Some(d) => match progress_rx.recv_timeout(d) {
+                        Ok(u) => Ok(u),
+                        Err(e) if e.is_timeout() => Err(ProgressPollError::Timeout),
+                        Err(_) => Err(ProgressPollError::Disconnected),
                     },
-                );
-            }
+                    None => progress_rx.recv().map_err(|_| ProgressPollError::Disconnected),
+                },
+                &completed_count_clone,
+                total_items,
+                |payload| {
+                    let _ = app_handle_progress.emit("op-progress", payload);
+                },
+            );
         });
 
         let mut total_bytes = 0u64;
@@ -642,19 +830,128 @@ pub async fn start_unzip_batch(
 
         let _ = progress_thread.join();
 
+        let cancelled = cancel_token.is_cancelled();
+        let incomplete = items_succeeded < total_items;
+        let success = first_error.is_none() && !cancelled && !incomplete;
+        let error_message = first_error.or_else(|| {
+            if cancelled || incomplete {
+                Some("Operation cancelled".to_string())
+            } else {
+                None
+            }
+        });
+
         let _ = app_handle.emit(
             "op-completed",
             CompletedPayload {
-                success: first_error.is_none(),
+                success,
                 is_zip: false,
                 total_bytes,
                 total_files,
                 items_completed: items_succeeded,
                 total_items,
-                error_message: first_error,
+                error_message,
             },
         );
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archive_helper_core::progress::ProgressUpdate;
+    use std::sync::mpsc;
+
+    #[test]
+    fn test_compute_concurrency_budget() {
+        assert_eq!(compute_concurrency_budget(false, 10), (1, 1));
+        assert_eq!(compute_concurrency_budget(false, 1), (1, 1));
+
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let (bw_single, jt_single) = compute_concurrency_budget(true, 1);
+        assert_eq!(bw_single, 1);
+        assert_eq!(jt_single, cores.max(1));
+
+        let (bw_many, jt_many) = compute_concurrency_budget(true, 10);
+        assert_eq!(bw_many, cores.clamp(1, 3));
+        assert_eq!(jt_many, (cores / bw_many).max(1));
+    }
+
+    #[test]
+    fn test_parallel_scan_items_preserves_order() {
+        let items: Vec<String> = (0..12).map(|i| format!("item_{:02}", i)).collect();
+        let seq = parallel_scan_items(&items, false, |p| {
+            let s = p.to_string_lossy();
+            let idx: u64 = s.strip_prefix("item_").unwrap().parse().unwrap();
+            (idx * 100, idx as usize + 1)
+        });
+        let par = parallel_scan_items(&items, true, |p| {
+            let s = p.to_string_lossy();
+            let idx: u64 = s.strip_prefix("item_").unwrap().parse().unwrap();
+            (idx * 100, idx as usize + 1)
+        });
+        assert_eq!(seq, par);
+        assert_eq!(par[0], (0, 1));
+        assert_eq!(par[11], (1100, 12));
+    }
+
+    #[test]
+    fn test_run_progress_forwarder_coalesces_and_flushes() {
+        let (tx, rx) = mpsc::channel::<ProgressUpdate>();
+        let completed = AtomicUsize::new(1);
+
+        let make_update = |id: &str, bytes: u64, files: usize| ProgressUpdate {
+            operation_id: id.to_string(),
+            item_name: format!("{}.zip", id),
+            stage: OperationStage::Archiving,
+            bytes_processed: bytes,
+            total_bytes: 1000,
+            files_processed: files,
+            total_files: 10,
+            current_file: Some("f.bin".to_string()),
+            bytes_per_sec: 1234.0,
+        };
+
+        // First update emits immediately; subsequent rapid updates for same id coalesce
+        // and must flush when the channel disconnects.
+        tx.send(make_update("item_0", 100, 1)).unwrap();
+        tx.send(make_update("item_0", 200, 2)).unwrap();
+        tx.send(make_update("item_0", 500, 5)).unwrap();
+        tx.send(make_update("item_1", 300, 3)).unwrap();
+        tx.send(make_update("item_1", 700, 7)).unwrap();
+        drop(tx);
+
+        let mut emitted = Vec::new();
+        run_progress_forwarder(
+            |timeout| match timeout {
+                Some(d) => match rx.recv_timeout(d) {
+                    Ok(u) => Ok(u),
+                    Err(mpsc::RecvTimeoutError::Timeout) => Err(ProgressPollError::Timeout),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Err(ProgressPollError::Disconnected),
+                },
+                None => rx.recv().map_err(|_| ProgressPollError::Disconnected),
+            },
+            &completed,
+            4,
+            |payload| emitted.push(payload),
+        );
+
+        let item0_updates: Vec<_> = emitted.iter().filter(|p| p.id == "item_0").collect();
+        let item1_updates: Vec<_> = emitted.iter().filter(|p| p.id == "item_1").collect();
+
+        assert!(!item0_updates.is_empty());
+        assert_eq!(item0_updates.last().unwrap().bytes_processed, 500);
+        assert_eq!(item0_updates.last().unwrap().files_processed, 5);
+        assert_eq!(item0_updates.last().unwrap().item_index, 1);
+        assert_eq!(item0_updates.last().unwrap().total_items, 4);
+
+        assert!(!item1_updates.is_empty());
+        assert_eq!(item1_updates.last().unwrap().bytes_processed, 700);
+        assert_eq!(item1_updates.last().unwrap().files_processed, 7);
+        assert!(emitted.len() <= 3, "expected coalescing, got {} emits", emitted.len());
+    }
 }

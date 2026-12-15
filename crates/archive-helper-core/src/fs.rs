@@ -15,7 +15,27 @@ use windows_sys::Win32::Storage::FileSystem::{
 /// Opens a file for reading with permissive sharing (`FILE_SHARE_READ | WRITE | DELETE`)
 /// and `FILE_FLAG_SEQUENTIAL_SCAN` on Windows so files open in other apps can still be read.
 pub fn open_resilient_read(path: &Path) -> std::io::Result<File> {
-    let normalized = normalize_extended_path(path);
+    let owned;
+    let target = {
+        #[cfg(windows)]
+        {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            if (bytes.starts_with(br"\\?\") || bytes.starts_with(br"\\.\"))
+                && !bytes.contains(&b'/')
+            {
+                path
+            } else {
+                owned = normalize_extended_path(path);
+                &owned
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            owned = normalize_extended_path(path);
+            &owned
+        }
+    };
+
     let mut options = OpenOptions::new();
     options.read(true);
 
@@ -26,7 +46,19 @@ pub fn open_resilient_read(path: &Path) -> std::io::Result<File> {
         options.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
     }
 
-    options.open(&normalized)
+    options.open(target)
+}
+
+#[cfg(windows)]
+fn apply_extended_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return path;
+    }
+    if let Some(unc_tail) = s.strip_prefix(r"\\") {
+        return PathBuf::from(format!(r"\\?\UNC\{}", unc_tail));
+    }
+    PathBuf::from(format!(r"\\?\{}", s))
 }
 
 /// Normalizes a Windows path to use the Win32 extended-length prefix (`\\?\`),
@@ -36,7 +68,16 @@ pub fn open_resilient_read(path: &Path) -> std::io::Result<File> {
 pub fn normalize_extended_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        let cleaned = clean_path_components(path);
+        let raw_cow = path.to_string_lossy();
+        let replaced_cow;
+        let pre = if raw_cow.contains('/') {
+            replaced_cow = raw_cow.replace('/', r"\");
+            Path::new(&replaced_cow)
+        } else {
+            path
+        };
+
+        let cleaned = clean_path_components(pre);
         let path_str = cleaned.to_string_lossy();
 
         if path_str.starts_with(r"\\?\") || path_str.starts_with(r"\\.\") {
@@ -44,21 +85,23 @@ pub fn normalize_extended_path(path: &Path) -> PathBuf {
         }
 
         // UNC network path: \\server\share -> \\?\UNC\server\share
-        if path_str.starts_with(r"\\") {
-            let unc_tail = &path_str[2..];
+        if let Some(unc_tail) = path_str.strip_prefix(r"\\") {
             return PathBuf::from(format!(r"\\?\UNC\{}", unc_tail));
         }
 
-        if path.is_absolute() {
+        if cleaned.is_absolute() {
             return PathBuf::from(format!(r"\\?\{}", path_str));
         }
 
         if let Ok(canonical) = dunce::canonicalize(&cleaned) {
-            let canon_str = canonical.to_string_lossy();
-            if !canon_str.starts_with(r"\\?\") {
-                return PathBuf::from(format!(r"\\?\{}", canon_str));
+            return apply_extended_prefix(canonical);
+        }
+
+        if let Ok(abs) = std::path::absolute(&cleaned) {
+            let ext = apply_extended_prefix(clean_path_components(&abs));
+            if ext.exists() {
+                return ext;
             }
-            return canonical;
         }
 
         cleaned
@@ -68,6 +111,22 @@ pub fn normalize_extended_path(path: &Path) -> PathBuf {
     {
         clean_path_components(path)
     }
+}
+
+/// Resolves relative paths (even when not yet created on disk) to an extended-length absolute path.
+pub fn normalize_output_path(path: &Path) -> PathBuf {
+    let norm = normalize_extended_path(path);
+    #[cfg(windows)]
+    {
+        let s = norm.to_string_lossy();
+        if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+            return norm;
+        }
+        if let Ok(abs) = std::path::absolute(&norm) {
+            return normalize_extended_path(&abs);
+        }
+    }
+    norm
 }
 
 /// Strips the `\\?\` or `\\?\UNC\` extended length prefix for clean display in UI status bars.
@@ -163,8 +222,15 @@ pub fn filter_redundant_sources(sources: &[PathBuf]) -> Vec<PathBuf> {
 
     let mut filtered = Vec::new();
     for path in &cleaned {
+        let norm_path = normalize_extended_path(path);
         let has_ancestor = cleaned.iter().any(|other| {
-            other != path && other.is_dir() && is_same_or_child_path(path, other)
+            if other == path {
+                return false;
+            }
+            let norm_other = normalize_extended_path(other);
+            norm_path != norm_other
+                && norm_other.is_dir()
+                && is_same_or_child_path(&norm_path, &norm_other)
         });
         if !has_ancestor {
             filtered.push(path.clone());
@@ -202,31 +268,45 @@ pub fn safe_delete_file(path: &Path, max_retries: u32, delay: Duration) -> std::
     Ok(())
 }
 
+fn clear_readonly_streaming(dir: &Path) {
+    for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
+        if let Ok(meta) = entry.metadata() {
+            let mut perm = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            if perm.readonly() {
+                perm.set_readonly(false);
+                let _ = std::fs::set_permissions(entry.path(), perm);
+            }
+        }
+    }
+}
+
 /// Resilient recursive directory deletion that clears read-only attributes on all nested files.
 pub fn safe_delete_dir_all(path: &Path, max_retries: u32, delay: Duration) -> std::io::Result<()> {
-    let norm = normalize_extended_path(path);
-    if !norm.exists() {
+    if max_retries == 0 {
         return Ok(());
     }
+    let norm = normalize_extended_path(path);
 
     for attempt in 1..=max_retries {
-        if let Ok(entries) = walkdir::WalkDir::new(&norm).into_iter().collect::<Result<Vec<_>, _>>() {
-            for entry in entries {
-                if let Ok(meta) = entry.metadata() {
-                    let mut perm = meta.permissions();
-                    if perm.readonly() {
-                        perm.set_readonly(false);
-                        let _ = std::fs::set_permissions(entry.path(), perm);
-                    }
-                }
-            }
+        if attempt > 1 {
+            clear_readonly_streaming(&norm);
         }
 
         match std::fs::remove_dir_all(&norm) {
-            Ok(_) => return Ok(()),
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) if attempt < max_retries => {
                 tracing::debug!("Retry {}/{} deleting directory '{}': {}", attempt, max_retries, path.display(), e);
                 sleep(delay);
+            }
+            Err(e) if max_retries == 1 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                clear_readonly_streaming(&norm);
+                return match std::fs::remove_dir_all(&norm) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                };
             }
             Err(e) => return Err(e),
         }
@@ -259,5 +339,80 @@ mod tests {
         assert!(is_same_or_child_path(child, parent));
         assert!(is_same_or_child_path(parent, parent));
         assert!(!is_same_or_child_path(outside, parent));
+    }
+
+    #[test]
+    fn test_safe_delete_dir_all_fast_path_and_missing() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("normal_tree");
+        let nested = target.join("sub");
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(target.join("a.txt"), b"hello")?;
+        std::fs::write(nested.join("b.txt"), b"world")?;
+
+        safe_delete_dir_all(&target, 3, Duration::from_millis(5))?;
+        assert!(!target.exists());
+
+        // Missing path should succeed cleanly.
+        let missing = dir.path().join("does_not_exist");
+        safe_delete_dir_all(&missing, 3, Duration::from_millis(5))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_safe_delete_dir_all_readonly_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("readonly_tree");
+        let nested = target.join("nested");
+        std::fs::create_dir_all(&nested)?;
+
+        let ro_file = nested.join("locked_ro.txt");
+        std::fs::write(&ro_file, b"readonly payload")?;
+        let mut perms = std::fs::metadata(&ro_file)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms)?;
+
+        safe_delete_dir_all(&target, 3, Duration::from_millis(5))?;
+        assert!(!target.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_extended_path_unc_and_relative() -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_extended_path(Path::new(r"\\server\share\dir\file.txt")),
+                PathBuf::from(r"\\?\UNC\server\share\dir\file.txt")
+            );
+            assert_eq!(
+                normalize_extended_path(Path::new(r"\\server\share\dir\..\file.txt")),
+                PathBuf::from(r"\\?\UNC\server\share\file.txt")
+            );
+            assert_eq!(
+                apply_extended_prefix(PathBuf::from(r"\\server\share\file.txt")),
+                PathBuf::from(r"\\?\UNC\server\share\file.txt")
+            );
+            assert_eq!(
+                normalize_extended_path(Path::new(r"C:\Games\osu\..\Songs")),
+                PathBuf::from(r"\\?\C:\Games\Songs")
+            );
+        }
+
+        let non_existent_rel = Path::new("non_existent_dir/../still_rel.txt");
+        let norm_rel = normalize_extended_path(non_existent_rel);
+        assert_eq!(norm_rel, PathBuf::from("still_rel.txt"));
+
+        // Existing relative path via open_resilient_read fast-path check
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, b"abc")?;
+        let ext = normalize_extended_path(&file);
+        let mut f = open_resilient_read(&ext)?;
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut f, &mut buf)?;
+        assert_eq!(buf, "abc");
+
+        Ok(())
     }
 }
