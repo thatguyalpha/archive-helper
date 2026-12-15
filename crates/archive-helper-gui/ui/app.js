@@ -57,6 +57,11 @@ const chkKeepMtimeUnzip = document.getElementById('chkKeepMtimeUnzip');
 const btnUnitMode = document.getElementById('btnUnitMode');
 const unitTop = document.getElementById('unitTop');
 const unitBottom = document.getElementById('unitBottom');
+const btnUpdate = document.getElementById('btnUpdate');
+const updateIconAvailable = document.getElementById('updateIconAvailable');
+const updateIconDownloading = document.getElementById('updateIconDownloading');
+const updateIconDownloaded = document.getElementById('updateIconDownloaded');
+const updateRingArc = document.getElementById('updateRingArc');
 const btnAdmin = document.getElementById('btnAdmin');
 const btnAlwaysOnTop = document.getElementById('btnAlwaysOnTop');
 const btnExit = document.getElementById('btnExit');
@@ -83,6 +88,14 @@ const inputZipName = document.getElementById('inputZipName');
 const msgZipValidation = document.getElementById('msgZipValidation');
 const btnModalCancel = document.getElementById('btnModalCancel');
 const btnModalSubmit = document.getElementById('btnModalSubmit');
+
+const portableUpdateModal = document.getElementById('portableUpdateModal');
+const portableModalTitle = document.getElementById('portableModalTitle');
+const btnPortableCancel = document.getElementById('btnPortableCancel');
+const btnPortableConfirm = document.getElementById('btnPortableConfirm');
+
+const UPDATE_RING_CIRC = 2 * Math.PI * 12;
+let updateState = null;
 
 const OUTER_CIRCUMFERENCE = 124.407;
 const INNER_CIRCUMFERENCE = 98.646;
@@ -854,4 +867,106 @@ listen('op-completed', (e) => {
   }
 });
 
+function renderUpdateButton(state) {
+  updateState = state || null;
+  if (!btnUpdate || !state) return;
+
+  const { status, availableVersion, downloadPercent, errorMessage } = state;
+  const visible = status === 'available' || status === 'downloading' || status === 'downloaded';
+
+  btnUpdate.classList.toggle('hidden', !visible);
+  btnUpdate.classList.toggle('is-downloading', status === 'downloading');
+  btnUpdate.setAttribute('aria-disabled', String(status === 'downloading'));
+
+  if (!visible) return;
+
+  updateIconAvailable.classList.toggle('hidden', status !== 'available');
+  updateIconDownloading.classList.toggle('hidden', status !== 'downloading');
+  updateIconDownloaded.classList.toggle('hidden', status !== 'downloaded');
+
+  const ver = availableVersion ? `v${availableVersion}` : 'update';
+  if (status === 'available') {
+    btnUpdate.title = errorMessage
+      ? `Download failed (${errorMessage}). Click to retry.`
+      : `Update ${ver} available — click to download`;
+  } else if (status === 'downloading') {
+    const pct = Math.min(100, Math.max(0, Number(downloadPercent ?? 0)));
+    const offset = UPDATE_RING_CIRC * (1 - pct / 100);
+    updateRingArc.style.strokeDashoffset = String(offset);
+    btnUpdate.title = `Downloading ${ver} (${Math.floor(pct)}%)`;
+  } else if (status === 'downloaded') {
+    btnUpdate.title = errorMessage
+      ? `Update failed (${errorMessage}). Click to retry.`
+      : `Restart to update to ${ver}`;
+  }
+  btnUpdate.setAttribute('aria-label', btnUpdate.title);
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && portableUpdateModal && !portableUpdateModal.classList.contains('hidden')) {
+    portableUpdateModal.classList.add('hidden');
+  }
+});
+
+async function initUpdater() {
+  try {
+    await listen('update-state', (e) => {
+      renderUpdateButton(e.payload);
+    });
+    const initial = await invoke('get_update_state');
+    if (initial) renderUpdateButton(initial);
+  } catch (e) {
+    console.error('Failed to init updater:', e);
+  }
+}
+
+if (btnUpdate) {
+  btnUpdate.addEventListener('click', async () => {
+    if (!updateState) return;
+    if (updateState.status === 'available') {
+      try {
+        await invoke('download_update');
+      } catch (err) {
+        console.error('Update download failed:', err);
+      }
+      return;
+    }
+    if (updateState.status === 'downloaded') {
+      if (isOperationRunning) {
+        btnUpdate.title = 'Finish active operation before restarting';
+        return;
+      }
+      if (updateState.mode === 'portable') {
+        const ver = updateState.availableVersion ? ` v${updateState.availableVersion}` : '';
+        portableModalTitle.textContent = `Update portable${ver}?`;
+        portableUpdateModal.classList.remove('hidden');
+        return;
+      }
+      try {
+        await invoke('install_update');
+      } catch (err) {
+        console.error('Update install failed:', err);
+      }
+    }
+  });
+}
+
+if (btnPortableCancel) {
+  btnPortableCancel.addEventListener('click', () => {
+    portableUpdateModal.classList.add('hidden');
+  });
+}
+
+if (btnPortableConfirm) {
+  btnPortableConfirm.addEventListener('click', async () => {
+    portableUpdateModal.classList.add('hidden');
+    try {
+      await invoke('install_update');
+    } catch (err) {
+      console.error('Portable update install failed:', err);
+    }
+  });
+}
+
 initSettings();
+initUpdater();

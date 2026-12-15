@@ -2,6 +2,7 @@
 
 mod commands;
 mod state;
+mod updater;
 
 use serde::Serialize;
 use state::AppState;
@@ -55,6 +56,7 @@ fn main() {
     let app_state = AppState::new();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             commands::load_settings,
@@ -69,6 +71,10 @@ fn main() {
             commands::start_zip_batch,
             commands::start_unzip_batch,
             commands::exit_app,
+            commands::get_update_state,
+            commands::check_for_update,
+            commands::download_update,
+            commands::install_update,
         ])
         .setup(|app| {
             let window = match app.get_webview_window("main") {
@@ -84,6 +90,7 @@ fn main() {
             }
 
             std::thread::spawn(|| {
+                updater::cleanup_portable_update_artifacts();
                 let cleaned = archive_helper_core::cleanup_orphaned_temp_files();
                 if !cleaned.is_empty() {
                     eprintln!(
@@ -92,6 +99,8 @@ fn main() {
                     );
                 }
             });
+
+            updater::start_background_poller(app.handle().clone());
 
             let always_on_top = app
                 .state::<AppState>()
