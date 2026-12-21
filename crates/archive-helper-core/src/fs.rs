@@ -223,6 +223,10 @@ pub fn is_same_or_child_path(child: &Path, directory: &Path) -> bool {
 /// Filters out redundant descendant paths if their ancestor is already included in the list.
 /// Also removes duplicate paths.
 pub fn filter_redundant_sources(sources: &[PathBuf]) -> Vec<PathBuf> {
+    if sources.len() <= 1 {
+        return sources.iter().map(|p| clean_path_components(p)).collect();
+    }
+
     let mut cleaned: Vec<PathBuf> = sources
         .iter()
         .map(|p| clean_path_components(p))
@@ -231,28 +235,57 @@ pub fn filter_redundant_sources(sources: &[PathBuf]) -> Vec<PathBuf> {
     cleaned.sort();
     cleaned.dedup();
 
-    let mut filtered = Vec::new();
-    for path in &cleaned {
-        let norm_path = normalize_extended_path(path);
-        let has_ancestor = cleaned.iter().any(|other| {
-            if other == path {
-                return false;
+    let mut filtered: Vec<PathBuf> = Vec::with_capacity(cleaned.len());
+    let mut active_ancestor: Option<PathBuf> = None;
+
+    for path in cleaned {
+        let norm_path = normalize_extended_path(&path);
+        if let Some(ref anc) = active_ancestor {
+            if norm_path != *anc && is_same_or_child_path(&norm_path, anc) {
+                continue;
             }
-            let norm_other = normalize_extended_path(other);
-            norm_path != norm_other
-                && norm_other.is_dir()
-                && is_same_or_child_path(&norm_path, &norm_other)
-        });
-        if !has_ancestor {
-            filtered.push(path.clone());
+            active_ancestor = None;
         }
+        if norm_path.is_dir() {
+            active_ancestor = Some(norm_path);
+        }
+        filtered.push(path);
     }
     filtered
 }
 
 /// Resilient file deletion that clears read-only attributes and retries on transient locks.
 pub fn safe_delete_file(path: &Path, max_retries: u32, delay: Duration) -> std::io::Result<()> {
+    if max_retries == 0 {
+        return Ok(());
+    }
     let norm = normalize_extended_path(path);
+
+    #[cfg(windows)]
+    {
+        let path_wide = to_wide_null(&norm);
+        for attempt in 1..=max_retries {
+            match delete_file_win32(&path_wide, 0) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if attempt < max_retries => {
+                    tracing::debug!(
+                        "Retry {}/{} deleting file '{}': {}",
+                        attempt,
+                        max_retries,
+                        path.display(),
+                        e
+                    );
+                    sleep(delay);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(windows))]
+    {
     if !norm.exists() {
         return Ok(());
     }
@@ -277,6 +310,21 @@ pub fn safe_delete_file(path: &Path, max_retries: u32, delay: Duration) -> std::
         }
     }
     Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn join_wide_child_into(out: &mut Vec<u16>, dir_wide: &[u16], child_name: &[u16]) {
+    let base_len = dir_wide.len().saturating_sub(1);
+    let needs_sep = base_len > 0 && dir_wide[base_len - 1] != b'\\' as u16;
+    out.clear();
+    out.reserve(base_len + usize::from(needs_sep) + child_name.len() + 1);
+    out.extend_from_slice(&dir_wide[..base_len]);
+    if needs_sep {
+        out.push(b'\\' as u16);
+    }
+    out.extend_from_slice(child_name);
+    out.push(0);
 }
 
 #[cfg(not(windows))]
@@ -407,6 +455,8 @@ fn delete_dir_recursive_win32(dir_wide: Vec<u16>, dir_attrs: u32) -> std::io::Re
 
     let pattern = join_wide_child(&dir_wide, &[b'*' as u16]);
     let mut subdirs: Vec<(Vec<u16>, u32)> = Vec::new();
+    let mut pending_files: Vec<(Vec<u16>, u32)> = Vec::new();
+    let mut file_wide_scratch: Vec<u16> = Vec::with_capacity(dir_wide.len() + 64);
     let mut first_err: Option<std::io::Error> = None;
 
     {
@@ -445,9 +495,9 @@ fn delete_dir_recursive_win32(dir_wide: Vec<u16>, dir_attrs: u32) -> std::io::Re
 
             let is_dot = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
             if !is_dot {
-                let child_wide = join_wide_child(&dir_wide, name);
                 let attrs = find_data.dwFileAttributes;
                 if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    let child_wide = join_wide_child(&dir_wide, name);
                     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                         if let Err(e) = remove_dir_win32(&child_wide, attrs) {
                             first_err.get_or_insert(e);
@@ -455,8 +505,16 @@ fn delete_dir_recursive_win32(dir_wide: Vec<u16>, dir_attrs: u32) -> std::io::Re
                     } else {
                         subdirs.push((child_wide, attrs));
                     }
-                } else if let Err(e) = delete_file_win32(&child_wide, attrs) {
-                    first_err.get_or_insert(e);
+                } else {
+                    const PARALLEL_FILE_UNLINK_THRESHOLD: usize = 64;
+                    if subdirs.is_empty() || pending_files.len() >= PARALLEL_FILE_UNLINK_THRESHOLD {
+                        pending_files.push((join_wide_child(&dir_wide, name), attrs));
+                    } else {
+                        join_wide_child_into(&mut file_wide_scratch, &dir_wide, name);
+                        if let Err(e) = delete_file_win32(&file_wide_scratch, attrs) {
+                            first_err.get_or_insert(e);
+                        }
+                    }
                 }
             }
 
@@ -466,6 +524,32 @@ fn delete_dir_recursive_win32(dir_wide: Vec<u16>, dir_attrs: u32) -> std::io::Re
                     first_err.get_or_insert_with(|| std::io::Error::from_raw_os_error(err as i32));
                 }
                 break;
+            }
+        }
+    }
+
+    if !pending_files.is_empty() {
+        if pending_files.len() >= 128 {
+            use rayon::prelude::*;
+            let file_err: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::new(None);
+            pending_files.par_chunks(32).for_each(|chunk| {
+                for (path_wide, attrs) in chunk {
+                    if let Err(e) = delete_file_win32(path_wide, *attrs) {
+                        let mut guard = file_err.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                    }
+                }
+            });
+            if let Some(e) = file_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                first_err.get_or_insert(e);
+            }
+        } else {
+            for (path_wide, attrs) in pending_files {
+                if let Err(e) = delete_file_win32(&path_wide, attrs) {
+                    first_err.get_or_insert(e);
+                }
             }
         }
     }

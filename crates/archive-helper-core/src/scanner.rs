@@ -92,11 +92,16 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
         return Err(ArchiveError::EmptySource);
     }
 
-    let filtered_sources = filter_redundant_sources(sources);
+    let filtered_sources = if sources.len() == 1 {
+        vec![crate::fs::clean_path_components(&sources[0])]
+    } else {
+        filter_redundant_sources(sources)
+    };
     if filtered_sources.is_empty() {
         return Err(ArchiveError::EmptySource);
     }
 
+    #[cfg(not(windows))]
     for src in &filtered_sources {
         let norm_src = crate::fs::normalize_extended_path(src);
         if !norm_src.exists() {
@@ -131,7 +136,7 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                 )
             };
             if ok == 0 {
-                continue;
+                return Err(ArchiveError::SourceNotFound(src.clone()));
             }
 
             let file_name = src
@@ -189,7 +194,11 @@ pub fn scan_sources(sources: &[PathBuf], predict_ext: bool) -> Result<PreScanRes
                     source_entries.extend(batch.entries);
                 }
 
-                source_entries.par_sort_unstable_by(|a, b| a.archive_path.cmp(&b.archive_path));
+                if source_entries.len() >= 2048 {
+                    source_entries.par_sort_unstable_by(|a, b| a.archive_path.cmp(&b.archive_path));
+                } else {
+                    source_entries.sort_unstable_by(|a, b| a.archive_path.cmp(&b.archive_path));
+                }
                 entries.extend(source_entries);
             } else {
                 if src
@@ -1096,11 +1105,7 @@ pub fn compute_selection_root(paths: &[PathBuf]) -> Option<PathBuf> {
         return None;
     }
     let first = clean_path_components(&paths[0]);
-    let mut root = if first.is_dir() {
-        first.parent().map(|p| p.to_path_buf())
-    } else {
-        first.parent().map(|p| p.to_path_buf())
-    };
+    let mut root = first.parent().map(|p| p.to_path_buf());
 
     for path in paths.iter().skip(1) {
         let clean = clean_path_components(path);

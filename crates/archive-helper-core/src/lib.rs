@@ -9,7 +9,10 @@ pub mod scanner;
 pub mod zip;
 
 pub use atomic::AtomicFileWriter;
-pub use batch::{BatchCoordinator, BatchTask, BatchTaskResult, recommended_batch_concurrency};
+pub use batch::{
+    BatchCoordinator, BatchTask, BatchTaskResult, StorageClass, detect_storage_class,
+    recommended_batch_concurrency, recommended_batch_concurrency_for_op,
+};
 pub use error::{ArchiveError, ArchiveWarning};
 pub use extract::{
     ExtractResult, UnzipOptions, extract_archive, extract_archive_with_id, inspect_zip,

@@ -4,20 +4,24 @@ use crate::fs::{
     strip_extended_prefix, validate_archive_name,
 };
 use crate::progress::{CancellationToken, OperationStage, ProgressUpdate, SharedProgress};
+use crate::zip::BufferPool;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{File, FileTimes};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use zip::read::ZipArchiveMetadata;
 use zip::{CompressionMethod, DateTime, HasZipMetadata, ZipArchive, ZipReadOptions};
 
-const WORKER_READ_BUF_SIZE: usize = 64 * 1024;
-const WORKER_STAGING_BUF_SIZE: usize = 1024 * 1024;
-const PREALLOC_THRESHOLD_BYTES: u64 = 64 * 1024;
+const WORKER_READ_BUF_SIZE: usize = 512 * 1024;
+const WORKER_STAGING_BUF_SIZE: usize = 4 * 1024 * 1024;
+const PREALLOC_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const STREAM_LARGE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IN_FLIGHT_EXTRACT_BYTES: usize = 128 * 1024 * 1024;
+const LARGE_PIPE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Options for archive extraction.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -403,6 +407,13 @@ fn create_collision_safe_file(base_path: &Path) -> std::io::Result<(File, PathBu
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
+        options.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    }
+
     let is_collision = |err: &std::io::Error, path: &Path| {
         err.kind() == std::io::ErrorKind::AlreadyExists
             || (err.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir())
@@ -583,6 +594,375 @@ fn extract_fallback_entry(
     Ok(())
 }
 
+fn read_exact_entry_bytes<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    entry_path: &Path,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), ArchiveError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        check_cancelled(cancellation)?;
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(ArchiveError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "Unexpected EOF while reading stored entry '{}'",
+                        entry_path.display()
+                    ),
+                )));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ArchiveError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+enum ExtractPipeMsg {
+    Data { buf: Vec<u8>, len: usize },
+    Eof,
+    Err(ArchiveError),
+}
+
+fn extract_stored_large_pipelined(
+    ctx: &ExtractContext<'_>,
+    desc: &EntryDescriptor,
+    reader: &mut BufferedFileReader<File>,
+    out_file: &mut File,
+) -> Result<(), ArchiveError> {
+    let entry = ctx.metadata.entry(desc.index)?;
+    let data_start = entry.get_metadata().data_start(reader)?;
+    reader.seek(SeekFrom::Start(data_start))?;
+
+    let (empty_tx, empty_rx) = crossbeam_channel::bounded::<Vec<u8>>(2);
+    let (full_tx, full_rx) = crossbeam_channel::bounded::<ExtractPipeMsg>(2);
+    let _ = empty_tx.send(vec![0u8; LARGE_PIPE_CHUNK_SIZE]);
+    let _ = empty_tx.send(vec![0u8; LARGE_PIPE_CHUNK_SIZE]);
+
+    let total_size = desc.size;
+    let entry_path = &desc.enclosed_path;
+    let cancellation = ctx.cancellation;
+
+    let res = std::thread::scope(|s| -> Result<u32, ArchiveError> {
+        let reader_handle = s.spawn(move || {
+            let mut remaining = total_size;
+            while remaining > 0 {
+                let Ok(mut buf) = empty_rx.recv() else {
+                    return;
+                };
+                let want = (remaining as usize).min(buf.len());
+                match read_exact_entry_bytes(reader, &mut buf[..want], entry_path, cancellation) {
+                    Ok(()) => {
+                        remaining -= want as u64;
+                        if full_tx.send(ExtractPipeMsg::Data { buf, len: want }).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = full_tx.send(ExtractPipeMsg::Err(e));
+                        return;
+                    }
+                }
+            }
+            let _ = full_tx.send(ExtractPipeMsg::Eof);
+        });
+
+        let mut hasher = crc32fast::Hasher::new();
+        let write_outcome = (|| -> Result<u32, ArchiveError> {
+            loop {
+                check_cancelled(cancellation)?;
+                match full_rx.recv() {
+                    Ok(ExtractPipeMsg::Data { buf, len }) => {
+                        let chunk = &buf[..len];
+                        hasher.update(chunk);
+                        out_file.write_all(chunk)?;
+                        ctx.progress.add_bytes_and_report_lazy(
+                            len as u64,
+                            OperationStage::Extracting,
+                            || Some(entry_path.to_string_lossy().into_owned()),
+                        );
+                        let _ = empty_tx.send(buf);
+                    }
+                    Ok(ExtractPipeMsg::Eof) => return Ok(hasher.finalize()),
+                    Ok(ExtractPipeMsg::Err(e)) => return Err(e),
+                    Err(_) => return Err(ArchiveError::Cancelled),
+                }
+            }
+        })();
+
+        drop(full_rx);
+        drop(empty_tx);
+        let _ = reader_handle.join();
+        write_outcome
+    });
+
+    let computed_crc = res?;
+    if computed_crc != desc.crc32 {
+        return Err(ArchiveError::Zip(zip::result::ZipError::InvalidArchive(
+            Cow::Owned(format!(
+                "CRC32 mismatch for '{}': expected {:#010x}, got {:#010x}",
+                desc.enclosed_path.display(),
+                desc.crc32,
+                computed_crc
+            )),
+        )));
+    }
+    Ok(())
+}
+
+fn write_preread_stored_entry(
+    ctx: &ExtractContext<'_>,
+    desc: &EntryDescriptor,
+    data: &[u8],
+) -> Result<(), ArchiveError> {
+    check_cancelled(ctx.cancellation)?;
+
+    let computed_crc = crc32fast::hash(data);
+    if computed_crc != desc.crc32 {
+        return Err(ArchiveError::Zip(zip::result::ZipError::InvalidArchive(
+            Cow::Owned(format!(
+                "CRC32 mismatch for '{}': expected {:#010x}, got {:#010x}",
+                desc.enclosed_path.display(),
+                desc.crc32,
+                computed_crc
+            )),
+        )));
+    }
+
+    let base_out_path = ctx.target_dir.join(&desc.enclosed_path);
+    let (mut out_file, out_path) = create_collision_safe_file(&base_out_path)?;
+    if desc.size >= PREALLOC_THRESHOLD_BYTES {
+        preallocate_file(&out_file, desc.size);
+    }
+    if !data.is_empty()
+        && let Err(err) = out_file.write_all(data)
+    {
+        drop(out_file);
+        let _ = std::fs::remove_file(&out_path);
+        return Err(ArchiveError::Io(err));
+    }
+    if ctx.keep_mtime
+        && let Some(mtime) = desc.mtime
+    {
+        let _ = out_file.set_times(FileTimes::new().set_modified(mtime));
+    }
+    drop(out_file);
+
+    if !data.is_empty() {
+        ctx.progress
+            .add_bytes_and_report_lazy(data.len() as u64, OperationStage::Extracting, || {
+                Some(desc.enclosed_path.to_string_lossy().into_owned())
+            });
+    }
+    ctx.progress
+        .inc_files_and_report_lazy(OperationStage::Extracting, || {
+            Some(desc.enclosed_path.to_string_lossy().into_owned())
+        });
+    Ok(())
+}
+
+struct StoredWriteJob<'a> {
+    desc: &'a EntryDescriptor,
+    buf: Option<Vec<u8>>,
+    len: usize,
+}
+
+fn extract_stored_pipelined(
+    ctx: &ExtractContext<'_>,
+    file_descriptors: &[EntryDescriptor],
+    writer_threads: usize,
+    shared_pool: &Mutex<BufferPool>,
+) -> Result<(), ArchiveError> {
+    let file = open_resilient_read(ctx.archive_path)?;
+    let mut reader = BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?;
+
+    let queue_cap = (writer_threads * 4).clamp(8, 64);
+    let (tx, rx) = crossbeam_channel::bounded::<StoredWriteJob<'_>>(queue_cap);
+    let error_slot: Mutex<Option<ArchiveError>> = Mutex::new(None);
+    let in_flight_gate = (Mutex::new(0usize), std::sync::Condvar::new());
+    let gate_ref = &in_flight_gate;
+
+    let res = std::thread::scope(|s| -> Result<(), ArchiveError> {
+        let mut handles = Vec::with_capacity(writer_threads);
+        for _ in 0..writer_threads {
+            let rx = rx.clone();
+            let err_ref = &error_slot;
+            handles.push(s.spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let res = match job.buf.as_deref() {
+                        Some(slice) => write_preread_stored_entry(ctx, job.desc, &slice[..job.len]),
+                        None => write_preread_stored_entry(ctx, job.desc, &[]),
+                    };
+                    if let Some(buf) = job.buf {
+                        let budget = job.len.max(4096);
+                        shared_pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .release(buf);
+                        let (lock, cvar) = gate_ref;
+                        let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *used = used.saturating_sub(budget);
+                        cvar.notify_one();
+                    }
+                    if let Err(e) = res {
+                        let mut guard = err_ref.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        let (_, cvar) = gate_ref;
+                        cvar.notify_all();
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(rx);
+
+        let reader_res = (|| -> Result<(), ArchiveError> {
+            for desc in file_descriptors {
+                check_cancelled(ctx.cancellation)?;
+                if error_slot.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                    break;
+                }
+
+                if desc.size == 0 {
+                    if tx
+                        .send(StoredWriteJob {
+                            desc,
+                            buf: None,
+                            len: 0,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                if desc.size > STREAM_LARGE_THRESHOLD_BYTES {
+                    let base_out_path = ctx.target_dir.join(&desc.enclosed_path);
+                    let (mut out_file, out_path) = create_collision_safe_file(&base_out_path)?;
+                    if desc.size >= PREALLOC_THRESHOLD_BYTES {
+                        preallocate_file(&out_file, desc.size);
+                    }
+                    if let Err(err) =
+                        extract_stored_large_pipelined(ctx, desc, &mut reader, &mut out_file)
+                    {
+                        drop(out_file);
+                        let _ = std::fs::remove_file(&out_path);
+                        return Err(err);
+                    }
+                    if ctx.keep_mtime
+                        && let Some(mtime) = desc.mtime
+                    {
+                        let _ = out_file.set_times(FileTimes::new().set_modified(mtime));
+                    }
+                    drop(out_file);
+                    ctx.progress
+                        .inc_files_and_report_lazy(OperationStage::Extracting, || {
+                            Some(desc.enclosed_path.to_string_lossy().into_owned())
+                        });
+                    continue;
+                }
+
+                let len = desc.size as usize;
+                let budget = len.max(4096);
+                {
+                    let (lock, cvar) = gate_ref;
+                    let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while *used > 0 && *used + budget > MAX_IN_FLIGHT_EXTRACT_BYTES {
+                        if error_slot.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                            break;
+                        }
+                        if ctx.cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(ArchiveError::Cancelled);
+                        }
+                        let (next, _) = cvar
+                            .wait_timeout(used, Duration::from_millis(20))
+                            .unwrap_or_else(|e| e.into_inner());
+                        used = next;
+                    }
+                    *used += budget;
+                }
+
+                let mut buf = shared_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .acquire(len);
+                let entry = ctx.metadata.entry(desc.index)?;
+                let data_start = match entry.get_metadata().data_start(&mut reader) {
+                    Ok(pos) => pos,
+                    Err(e) => {
+                        shared_pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .release(buf);
+                        let (lock, cvar) = gate_ref;
+                        let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *used = used.saturating_sub(budget);
+                        cvar.notify_one();
+                        return Err(e.into());
+                    }
+                };
+                if let Err(e) = reader.seek(SeekFrom::Start(data_start)) {
+                    shared_pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release(buf);
+                    let (lock, cvar) = gate_ref;
+                    let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *used = used.saturating_sub(budget);
+                    cvar.notify_one();
+                    return Err(ArchiveError::Io(e));
+                }
+                if let Err(e) =
+                    read_exact_entry_bytes(&mut reader, &mut buf[..len], &desc.enclosed_path, ctx.cancellation)
+                {
+                    shared_pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release(buf);
+                    let (lock, cvar) = gate_ref;
+                    let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *used = used.saturating_sub(budget);
+                    cvar.notify_one();
+                    return Err(e);
+                }
+
+                if tx
+                    .send(StoredWriteJob {
+                        desc,
+                        buf: Some(buf),
+                        len,
+                    })
+                    .is_err()
+                {
+                    let (lock, cvar) = gate_ref;
+                    let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *used = used.saturating_sub(budget);
+                    cvar.notify_one();
+                    break;
+                }
+            }
+            Ok(())
+        })();
+
+        drop(tx);
+        for h in handles {
+            let _ = h.join();
+        }
+        reader_res
+    });
+
+    if let Some(e) = error_slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(e);
+    }
+    res
+}
+
 fn extract_one_file(
     ctx: &ExtractContext<'_>,
     desc: &EntryDescriptor,
@@ -602,7 +982,12 @@ fn extract_one_file(
         && desc.compressed_size == desc.size;
 
     let write_res = if use_stored_fast_path {
-        extract_stored_entry(ctx, desc, state, &mut out_file)
+        if desc.size > STREAM_LARGE_THRESHOLD_BYTES {
+            let (reader, _) = state.split_mut(ctx.archive_path)?;
+            extract_stored_large_pipelined(ctx, desc, reader, &mut out_file)
+        } else {
+            extract_stored_entry(ctx, desc, state, &mut out_file)
+        }
     } else {
         extract_fallback_entry(ctx, desc, state, &mut out_file)
     };
@@ -647,18 +1032,42 @@ pub fn extract_archive_with_id(
     progress_tx: Option<crossbeam_channel::Sender<ProgressUpdate>>,
     operation_id: Option<&str>,
 ) -> Result<ExtractResult, ArchiveError> {
+    let local_pool = Mutex::new(BufferPool::new());
+    extract_archive_with_resources(
+        archive_path,
+        options,
+        cancellation,
+        progress_tx,
+        operation_id,
+        &local_pool,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_archive_with_resources(
+    archive_path: &Path,
+    options: &UnzipOptions,
+    cancellation: Option<&CancellationToken>,
+    progress_tx: Option<crossbeam_channel::Sender<ProgressUpdate>>,
+    operation_id: Option<&str>,
+    shared_pool: &Mutex<BufferPool>,
+    shared_rayon: Option<&rayon::ThreadPool>,
+) -> Result<ExtractResult, ArchiveError> {
     let start_time = Instant::now();
     let archive_path = normalize_extended_path(archive_path);
-
-    if !archive_path.exists() {
-        return Err(ArchiveError::SourceNotFound(archive_path));
-    }
 
     if let Some(token) = cancellation {
         token.check_cancelled()?;
     }
 
-    let file = open_resilient_read(&archive_path)?;
+    let file = match open_resilient_read(&archive_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ArchiveError::SourceNotFound(archive_path));
+        }
+        Err(e) => return Err(ArchiveError::Io(e)),
+    };
     let zip = ZipArchive::new(BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?)?;
 
     let raw_stem = archive_path
@@ -743,10 +1152,15 @@ pub fn extract_archive_with_id(
     let leaf_dirs = collect_leaf_dirs(&descriptors);
     std::fs::create_dir_all(&base_dir)?;
     if options.keep_top_dir {
-        if is_reparse_or_symlink(&target_dir)? {
-            return Err(ArchiveError::ZipSlipDetected(archive_stem));
+        match std::fs::create_dir(&target_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_reparse_or_symlink(&target_dir)? {
+                    return Err(ArchiveError::ZipSlipDetected(archive_stem));
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
-        std::fs::create_dir_all(&target_dir)?;
     }
     if !leaf_dirs.is_empty() {
         ensure_safe_dir_tree(&target_dir, &leaf_dirs)?;
@@ -778,11 +1192,25 @@ pub fn extract_archive_with_id(
             progress: &progress,
         };
         let single_threaded = options.max_threads == Some(1) || file_descriptors.len() == 1;
+        let all_stored = file_descriptors.iter().all(|d| {
+            !d.is_encrypted
+                && d.compression_method == CompressionMethod::Stored
+                && d.compressed_size == d.size
+        });
         if single_threaded {
             let mut state = WorkerState::new();
             for desc in &file_descriptors {
                 extract_one_file(&ctx, desc, &mut state)?;
             }
+        } else if all_stored {
+            let desired_threads = match options.max_threads {
+                Some(n) if n > 1 => n,
+                _ => std::thread::available_parallelism()
+                    .map(|n| n.get().min(8))
+                    .unwrap_or(4),
+            };
+            let writer_threads = desired_threads.min(file_descriptors.len()).max(1);
+            extract_stored_pipelined(&ctx, &file_descriptors, writer_threads, shared_pool)?;
         } else {
             let desired_threads = match options.max_threads {
                 Some(n) if n > 1 => n,
@@ -791,18 +1219,22 @@ pub fn extract_archive_with_id(
                     .unwrap_or(4),
             };
             let thread_count = desired_threads.min(file_descriptors.len()).max(1);
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(thread_count)
-                .build()
-                .map_err(|e| ArchiveError::Other(format!("Failed to build extraction pool: {e}")))?;
-
-            pool.install(|| {
+            let run_parallel = || {
                 file_descriptors
                     .par_iter()
                     .try_for_each_init(WorkerState::new, |state, desc| {
                         extract_one_file(&ctx, desc, state)
                     })
-            })?;
+            };
+            if let Some(pool) = shared_rayon {
+                pool.install(run_parallel)?;
+            } else {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(thread_count)
+                    .build()
+                    .map_err(|e| ArchiveError::Other(format!("Failed to build extraction pool: {e}")))?;
+                pool.install(run_parallel)?;
+            }
         }
     }
 
