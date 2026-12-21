@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod batch;
+mod cli;
 mod drop_target;
 mod render;
 mod settings;
@@ -1450,6 +1451,10 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn main() {
+    if let Some(code) = cli::maybe_run_cli() {
+        std::process::exit(code);
+    }
+
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("ArchiveHelper encountered a fatal error:\n\n{}\n", info);
         if let Ok(app_data) = std::env::var("APPDATA") {

@@ -69,12 +69,13 @@ impl CancellationToken {
 
     /// Sets the token to cancelled state.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     /// Returns true if cancellation has been requested.
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     /// Helper to return `Err(ArchiveError::Cancelled)` if cancelled.
@@ -199,6 +200,9 @@ impl ProgressReporter {
 /// Uses relaxed atomics for byte and file counters and a CAS-guarded millisecond
 /// timestamp throttle so worker threads do not allocate `current_file` strings or
 /// contend on channels when updates are throttled.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 pub struct SharedProgress {
     operation_id: String,
     item_name: String,
@@ -206,10 +210,10 @@ pub struct SharedProgress {
     total_files: usize,
     start: Instant,
     report_interval_ms: u64,
-    bytes_processed: AtomicU64,
-    files_processed: AtomicUsize,
-    last_report_ms: AtomicU64,
-    last_bytes: AtomicU64,
+    bytes_processed: CachePadded<AtomicU64>,
+    files_processed: CachePadded<AtomicUsize>,
+    last_report_ms: CachePadded<AtomicU64>,
+    last_bytes: CachePadded<AtomicU64>,
     sender: Option<crossbeam_channel::Sender<ProgressUpdate>>,
 }
 
@@ -229,10 +233,10 @@ impl SharedProgress {
             total_files,
             start: Instant::now() - Duration::from_millis(100),
             report_interval_ms: 40,
-            bytes_processed: AtomicU64::new(0),
-            files_processed: AtomicUsize::new(0),
-            last_report_ms: AtomicU64::new(0),
-            last_bytes: AtomicU64::new(0),
+            bytes_processed: CachePadded(AtomicU64::new(0)),
+            files_processed: CachePadded(AtomicUsize::new(0)),
+            last_report_ms: CachePadded(AtomicU64::new(0)),
+            last_bytes: CachePadded(AtomicU64::new(0)),
             sender,
         }
     }
@@ -245,25 +249,25 @@ impl SharedProgress {
     /// Atomically adds `bytes` to the processed counter and returns the updated total.
     #[inline]
     pub fn add_bytes(&self, bytes: u64) -> u64 {
-        self.bytes_processed.fetch_add(bytes, Ordering::Relaxed) + bytes
+        self.bytes_processed.0.fetch_add(bytes, Ordering::Relaxed) + bytes
     }
 
     /// Atomically increments the completed file counter and returns the updated total.
     #[inline]
     pub fn inc_files(&self) -> usize {
-        self.files_processed.fetch_add(1, Ordering::Relaxed) + 1
+        self.files_processed.0.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Returns the total bytes processed so far.
     #[inline]
     pub fn bytes_processed(&self) -> u64 {
-        self.bytes_processed.load(Ordering::Relaxed)
+        self.bytes_processed.0.load(Ordering::Relaxed)
     }
 
     /// Returns the total files processed so far.
     #[inline]
     pub fn files_processed(&self) -> usize {
-        self.files_processed.load(Ordering::Relaxed)
+        self.files_processed.0.load(Ordering::Relaxed)
     }
 
     /// Returns true if a channel is attached and the throttle interval has elapsed.
@@ -273,17 +277,17 @@ impl SharedProgress {
             return false;
         }
         let now_ms = self.elapsed_ms();
-        let prev_ms = self.last_report_ms.load(Ordering::Relaxed);
+        let prev_ms = self.last_report_ms.0.load(Ordering::Relaxed);
         now_ms.saturating_sub(prev_ms) >= self.report_interval_ms
     }
 
     /// Sends a progress update immediately without checking the throttle interval.
     pub fn send_immediate(&self, stage: OperationStage, current_file: Option<String>) {
         let now_ms = self.elapsed_ms();
-        let prev_ms = self.last_report_ms.swap(now_ms, Ordering::AcqRel);
-        let bytes = self.bytes_processed.load(Ordering::Relaxed);
-        let files = self.files_processed.load(Ordering::Relaxed);
-        let prev_bytes = self.last_bytes.swap(bytes, Ordering::Relaxed);
+        let prev_ms = self.last_report_ms.0.swap(now_ms, Ordering::AcqRel);
+        let bytes = self.bytes_processed.0.load(Ordering::Relaxed);
+        let files = self.files_processed.0.load(Ordering::Relaxed);
+        let prev_bytes = self.last_bytes.0.swap(bytes, Ordering::Relaxed);
 
         let elapsed_secs = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
         let bytes_delta = bytes.saturating_sub(prev_bytes);
@@ -320,22 +324,23 @@ impl SharedProgress {
         };
 
         let now_ms = self.elapsed_ms();
-        let prev_ms = self.last_report_ms.load(Ordering::Relaxed);
+        let prev_ms = self.last_report_ms.0.load(Ordering::Relaxed);
         if now_ms.saturating_sub(prev_ms) < self.report_interval_ms {
             return;
         }
 
         if self
             .last_report_ms
+            .0
             .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             return;
         }
 
-        let bytes = self.bytes_processed.load(Ordering::Relaxed);
-        let files = self.files_processed.load(Ordering::Relaxed);
-        let prev_bytes = self.last_bytes.swap(bytes, Ordering::Relaxed);
+        let bytes = self.bytes_processed.0.load(Ordering::Relaxed);
+        let files = self.files_processed.0.load(Ordering::Relaxed);
+        let prev_bytes = self.last_bytes.0.swap(bytes, Ordering::Relaxed);
 
         let elapsed_secs = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
         let bytes_delta = bytes.saturating_sub(prev_bytes);

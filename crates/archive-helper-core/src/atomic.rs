@@ -1,6 +1,7 @@
-use std::fs::{File, OpenOptions};
+use std::fs::{File, FileTimes, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// RAII wrapper for atomic temporary file writes; deletes uncommitted temp files on drop.
 pub struct AtomicFileWriter {
@@ -19,6 +20,21 @@ impl AtomicFileWriter {
     }
 
     pub fn with_buffer_size(target_path: &Path, buffer_size: usize) -> io::Result<Self> {
+        Self::with_buffer_size_inner(target_path, buffer_size, true)
+    }
+
+    pub(crate) fn with_buffer_size_existing_parent(
+        target_path: &Path,
+        buffer_size: usize,
+    ) -> io::Result<Self> {
+        Self::with_buffer_size_inner(target_path, buffer_size, false)
+    }
+
+    fn with_buffer_size_inner(
+        target_path: &Path,
+        buffer_size: usize,
+        ensure_parent: bool,
+    ) -> io::Result<Self> {
         let target_path = target_path.to_path_buf();
         let parent_dir = target_path.parent().ok_or_else(|| {
             io::Error::new(
@@ -27,7 +43,7 @@ impl AtomicFileWriter {
             )
         })?;
 
-        if !parent_dir.as_os_str().is_empty() {
+        if ensure_parent && !parent_dir.as_os_str().is_empty() {
             std::fs::create_dir_all(parent_dir)?;
         }
 
@@ -99,6 +115,39 @@ impl AtomicFileWriter {
         Ok(())
     }
 
+    /// Writes `data` at absolute file `offset` without disturbing the current position.
+    /// Call only after `flush()` so buffered data is already on the underlying file.
+    pub(crate) fn write_at_after_flush(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let Some(ref mut w) = self.writer else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Writer already closed",
+            ));
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let file = w.get_ref();
+            let mut written = 0usize;
+            while written < data.len() {
+                let n = file.seek_write(&data[written..], offset + written as u64)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole patch buffer",
+                    ));
+                }
+                written += n;
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            w.seek(SeekFrom::Start(offset))?;
+            w.write_all(data)
+        }
+    }
+
     /// Returns a reference to the temporary file path.
     pub fn temp_path(&self) -> &Path {
         &self.temp_path
@@ -111,24 +160,48 @@ impl AtomicFileWriter {
 
     /// Flushes all remaining buffers, closes the file handle, and atomically moves
     /// the temporary file to the final destination path.
-    pub fn commit(mut self) -> io::Result<PathBuf> {
+    pub fn commit(self) -> io::Result<PathBuf> {
+        self.commit_with_mtime(None).map(|(p, _)| p)
+    }
+
+    /// Like `commit`, but optionally applies `mtime` directly to the open temp handle
+    /// before closing and renaming, avoiding a post-rename reopen.
+    /// Returns `(final_path, mtime_error)` so callers can emit a non-fatal warning.
+    pub fn commit_with_mtime(
+        mut self,
+        mtime: Option<SystemTime>,
+    ) -> io::Result<(PathBuf, Option<io::Error>)> {
+        let mut mtime_err = None;
         if let Some(mut w) = self.writer.take() {
             w.flush()?;
-        }
-        // Close the handle before renaming so Windows does not reject the move.
-        if let Ok(meta) = std::fs::metadata(&self.target_path) {
-            let mut perm = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            if perm.readonly() {
-                perm.set_readonly(false);
-                let _ = std::fs::set_permissions(&self.target_path, perm);
+            if let Some(mt) = mtime
+                && let Err(e) = w.get_ref().set_times(FileTimes::new().set_modified(mt))
+            {
+                mtime_err = Some(e);
             }
         }
-
-        std::fs::rename(&self.temp_path, &self.target_path)?;
+        // Close the handle before renaming so Windows does not reject the move.
+        // Only stat/clear read-only target attribute if the initial rename fails.
+        if let Err(e) = std::fs::rename(&self.temp_path, &self.target_path) {
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && let Ok(meta) = std::fs::metadata(&self.target_path)
+            {
+                let mut perm = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                if perm.readonly() {
+                    perm.set_readonly(false);
+                    let _ = std::fs::set_permissions(&self.target_path, perm);
+                    std::fs::rename(&self.temp_path, &self.target_path)?;
+                } else {
+                    return Err(e);
+                }
+            } else {
+                return Err(e);
+            }
+        }
         self.committed = true;
         crate::journal::unregister_temp_file(&self.temp_path);
-        Ok(self.target_path.clone())
+        Ok((self.target_path.clone(), mtime_err))
     }
 
     /// Explicitly aborts and cleans up the temporary file immediately.

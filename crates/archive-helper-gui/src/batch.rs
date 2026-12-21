@@ -126,14 +126,14 @@ fn quick_scan_folder(path: &Path) -> (u64, usize) {
     (0, 0)
 }
 
-fn scan_zip_source(path: &Path, predict_ext: bool) -> (u64, usize, Option<PreScanResult>) {
+pub(crate) fn scan_zip_source(path: &Path, predict_ext: bool) -> (u64, usize, Option<PreScanResult>) {
     match archive_helper_core::scan_sources(&[path.to_path_buf()], predict_ext) {
         Ok(res) => (res.total_bytes, res.total_files, Some(res)),
         Err(_) => (0, 0, None),
     }
 }
 
-fn parallel_scan_items<T, F>(items: &[String], fast: bool, scan_fn: F) -> Vec<T>
+pub(crate) fn parallel_scan_items<T, F>(items: &[String], fast: bool, scan_fn: F) -> Vec<T>
 where
     T: Send + Clone + Default,
     F: Fn(&Path) -> T + Sync,
@@ -179,8 +179,18 @@ where
     results
 }
 
-fn compute_concurrency_budget(fast: bool, task_count: usize) -> (usize, usize) {
+#[cfg(test)]
+pub(crate) fn compute_concurrency_budget(fast: bool, task_count: usize) -> (usize, usize) {
     archive_helper_core::recommended_batch_concurrency(fast, task_count)
+}
+
+pub(crate) fn compute_concurrency_budget_for_op(
+    fast: bool,
+    task_count: usize,
+    is_unzip: bool,
+    sample_path: Option<&Path>,
+) -> (usize, usize) {
+    archive_helper_core::recommended_batch_concurrency_for_op(fast, task_count, is_unzip, sample_path)
 }
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(40);
@@ -319,7 +329,7 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-fn sort_paths_naturally(items: &mut [String]) {
+pub(crate) fn sort_paths_naturally(items: &mut [String]) {
     items.sort_by(|a, b| {
         let name_a = Path::new(a)
             .file_name()
@@ -355,7 +365,11 @@ pub fn start_zip_batch(
         sort_paths_naturally(&mut items);
 
         let task_count = if single_zip_name.is_some() { 1 } else { items.len() };
-        let (batch_workers, per_job_threads) = compute_concurrency_budget(fast, task_count);
+        let sample_path = dest_dir
+            .as_deref()
+            .or_else(|| items.first().map(Path::new));
+        let (batch_workers, per_job_threads) =
+            compute_concurrency_budget_for_op(fast, task_count, false, sample_path);
 
         let options = ZipOptions {
             delete_original,
@@ -411,14 +425,14 @@ pub fn start_zip_batch(
                     })
                     .collect();
 
-                let mut weighted: Vec<(u64, BatchTask)> = items
+                let tasks: Vec<BatchTask> = items
                     .into_iter()
                     .zip(scanned)
                     .enumerate()
-                    .map(|(i, (p, (total_bytes, _, scan_opt)))| {
+                    .map(|(i, (p, (_, _, scan_opt)))| {
                         let id = format!("item_{}", i);
                         let src = PathBuf::from(p);
-                        let task = match scan_opt {
+                        match scan_opt {
                             Some(scan_result) => BatchTask::ZipWithScan {
                                 id,
                                 sources: vec![src],
@@ -432,14 +446,9 @@ pub fn start_zip_batch(
                                 custom_name: None,
                                 options: options.clone(),
                             },
-                        };
-                        (total_bytes, task)
+                        }
                     })
                     .collect();
-                if fast && weighted.len() > 1 {
-                    weighted.sort_by_key(|a| std::cmp::Reverse(a.0));
-                }
-                let tasks = weighted.into_iter().map(|(_, task)| task).collect();
                 (init, tasks)
             };
 
@@ -562,7 +571,11 @@ pub fn start_unzip_batch(
         let mut items = items;
         sort_paths_naturally(&mut items);
 
-        let (batch_workers, per_job_threads) = compute_concurrency_budget(fast, items.len());
+        let sample_path = dest_dir
+            .as_deref()
+            .or_else(|| items.first().map(Path::new));
+        let (batch_workers, per_job_threads) =
+            compute_concurrency_budget_for_op(fast, items.len(), true, sample_path);
 
         let options = UnzipOptions {
             delete_original,
@@ -609,25 +622,15 @@ pub fn start_unzip_batch(
             items: init_items,
         }));
 
-        let mut weighted: Vec<(u64, BatchTask)> = items
+        let tasks: Vec<BatchTask> = items
             .into_iter()
-            .zip(scanned.iter())
             .enumerate()
-            .map(|(i, (p, &(total_bytes, _)))| {
-                (
-                    total_bytes,
-                    BatchTask::Unzip {
-                        id: format!("item_{}", i),
-                        archive_path: PathBuf::from(p),
-                        options: options.clone(),
-                    },
-                )
+            .map(|(i, p)| BatchTask::Unzip {
+                id: format!("item_{}", i),
+                archive_path: PathBuf::from(p),
+                options: options.clone(),
             })
             .collect();
-        if fast && weighted.len() > 1 {
-            weighted.sort_by_key(|a| std::cmp::Reverse(a.0));
-        }
-        let tasks: Vec<BatchTask> = weighted.into_iter().map(|(_, task)| task).collect();
 
         let total_items = tasks.len();
         let coordinator = BatchCoordinator::new(batch_workers);
@@ -728,11 +731,15 @@ mod tests {
             .unwrap_or(4);
         let (bw_single, jt_single) = compute_concurrency_budget(true, 1);
         assert_eq!(bw_single, 1);
-        assert_eq!(jt_single, cores.max(1));
+        assert_eq!(jt_single, cores.clamp(1, 8));
 
         let (bw_many, jt_many) = compute_concurrency_budget(true, 10);
-        assert_eq!(bw_many, cores.clamp(1, 3));
-        assert_eq!(jt_many, (cores / bw_many).max(1));
+        assert_eq!(bw_many, cores.clamp(1, 2));
+        assert_eq!(jt_many, (cores / bw_many).clamp(1, 2));
+
+        let (uw, ut) = compute_concurrency_budget_for_op(true, 10, true, None);
+        assert_eq!(uw, 1);
+        assert_eq!(ut, cores.clamp(1, 4));
     }
 
     #[test]

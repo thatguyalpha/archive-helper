@@ -101,6 +101,18 @@ fn save_cached_entries(journal_path: &Path, entries: &[(PathBuf, PathBuf)]) {
 }
 
 fn normalize_for_comparison(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.starts_with(br"\\?\") {
+            let has_dot = path
+                .components()
+                .any(|c| matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir));
+            if !has_dot {
+                return crate::fs::strip_extended_prefix(path);
+            }
+        }
+    }
     if let Ok(canon) = dunce::canonicalize(path) {
         return canon;
     }

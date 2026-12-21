@@ -15,11 +15,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zip::DateTime;
 
-const SMALL_FILE_THRESHOLD: u64 = 2 * 1024 * 1024; // 2 MiB
+const SMALL_FILE_THRESHOLD: u64 = 16 * 1024 * 1024; // 16 MiB
 const SMALL_BUF_BUCKET_LIMIT: usize = 128 * 1024; // 128 KiB
 const MAX_SMALL_POOL_BUFFERS: usize = 128; // up to 16 MiB
-const MAX_MEDIUM_POOL_BUFFERS: usize = 24; // up to 48 MiB
-const MAX_IN_FLIGHT_BYTES: usize = 48 * 1024 * 1024; // 48 MiB
+const MAX_MEDIUM_POOL_BUFFERS: usize = 32; // up to ~192 MiB peak across batch
+const MAX_IN_FLIGHT_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 const ZIP64_U32_SENTINEL: u32 = 0xFFFF_FFFF;
 const ZIP64_U16_SENTINEL: u16 = 0xFFFF;
 const ZIP_FLAG_UTF8: u16 = 0x0800;
@@ -210,8 +210,8 @@ fn build_normalized_roots(sources: &[PathBuf]) -> Vec<PreNormalizedRoot> {
 fn is_extended_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
-        let s = path.to_string_lossy();
-        s.starts_with(r"\\?\") || s.starts_with(r"\\.\")
+        let b = path.as_os_str().as_encoded_bytes();
+        b.starts_with(br"\\?\") || b.starts_with(br"\\.\")
     }
     #[cfg(not(windows))]
     {
@@ -265,33 +265,41 @@ fn open_resilient_with_normalized(normalized_path: &Path) -> io::Result<File> {
 }
 
 struct StreamedEntryState {
-    name: String,
     header_start: u64,
+    name_len: u16,
     dos_time: u16,
     dos_date: u16,
     zip64_lfh: bool,
 }
 
+struct LfhPatch {
+    header_start: u64,
+    patch12: [u8; 12],
+    zip64_patch: Option<(u64, [u8; 16])>,
+}
+
 /// High-speed Stored (method 0) ZIP32 & ZIP64 writer.
 ///
-/// Writes Local File Headers without Data Descriptors for pre-read files, patches LFHs via `Seek`
-/// for streamed large files (rolling back cleanly on mid-read failure), and accumulates Central
-/// Directory records in a single contiguous byte buffer.
-struct StoredZipWriter<W: Write + Seek> {
-    writer: W,
+/// Writes Local File Headers without Data Descriptors for pre-read files, defers LFH patching
+/// for streamed large files until `finish()` (avoiding mid-stream `BufWriter::seek` flushes),
+/// and accumulates Central Directory records in a single contiguous byte buffer.
+struct StoredZipWriter {
+    writer: AtomicFileWriter,
     current_offset: u64,
     cd_buffer: Vec<u8>,
+    pending_patches: Vec<LfhPatch>,
     entry_count: u64,
     needs_zip64: bool,
     any_rollback: bool,
 }
 
-impl<W: Write + Seek> StoredZipWriter<W> {
-    fn new(writer: W, estimated_entries: usize) -> Self {
+impl StoredZipWriter {
+    fn new(writer: AtomicFileWriter, estimated_entries: usize) -> Self {
         Self {
             writer,
             current_offset: 0,
             cd_buffer: Vec::with_capacity(estimated_entries.saturating_mul(80).min(16 * 1024 * 1024)),
+            pending_patches: Vec::new(),
             entry_count: 0,
             needs_zip64: false,
             any_rollback: false,
@@ -331,18 +339,33 @@ impl<W: Write + Seek> StoredZipWriter<W> {
         lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
         lfh[28..30].copy_from_slice(&extra_len.to_le_bytes());
 
-        self.writer.write_all(&lfh)?;
-        self.writer.write_all(name_bytes)?;
-        if use_zip64 {
-            let mut extra = [0u8; 20];
-            extra[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
-            extra[2..4].copy_from_slice(&16u16.to_le_bytes());
-            extra[4..12].copy_from_slice(&size.to_le_bytes());
-            extra[12..20].copy_from_slice(&size.to_le_bytes());
-            self.writer.write_all(&extra)?;
+        let total_len = 30 + name_bytes.len() + extra_len as usize;
+        if total_len <= 512 {
+            let mut combined = [0u8; 512];
+            combined[..30].copy_from_slice(&lfh);
+            combined[30..30 + name_bytes.len()].copy_from_slice(name_bytes);
+            if use_zip64 {
+                let off = 30 + name_bytes.len();
+                combined[off..off + 2].copy_from_slice(&0x0001u16.to_le_bytes());
+                combined[off + 2..off + 4].copy_from_slice(&16u16.to_le_bytes());
+                combined[off + 4..off + 12].copy_from_slice(&size.to_le_bytes());
+                combined[off + 12..off + 20].copy_from_slice(&size.to_le_bytes());
+            }
+            self.writer.write_all(&combined[..total_len])?;
+        } else {
+            self.writer.write_all(&lfh)?;
+            self.writer.write_all(name_bytes)?;
+            if use_zip64 {
+                let mut extra = [0u8; 20];
+                extra[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
+                extra[2..4].copy_from_slice(&16u16.to_le_bytes());
+                extra[4..12].copy_from_slice(&size.to_le_bytes());
+                extra[12..20].copy_from_slice(&size.to_le_bytes());
+                self.writer.write_all(&extra)?;
+            }
         }
 
-        self.current_offset += 30 + name_bytes.len() as u64 + extra_len as u64;
+        self.current_offset += total_len as u64;
         Ok(())
     }
 
@@ -455,9 +478,14 @@ impl<W: Write + Seek> StoredZipWriter<W> {
         // so a slightly growing file never outgrows its 32-bit LFH slots.
         let zip64_lfh = estimated_size >= (ZIP64_U32_SENTINEL as u64).saturating_sub(64 * 1024 * 1024);
         self.write_lfh(name_bytes, 0, 0, dos_time, dos_date, zip64_lfh)?;
+        // Flush the tiny LFH before streaming multi-MiB chunks so BufWriter stays empty
+        // and subsequent chunks bypass BufWriter without a misaligned full-file memcpy.
+        if estimated_size >= AtomicFileWriter::DEFAULT_BUFFER_SIZE as u64 {
+            self.writer.flush()?;
+        }
         Ok(StreamedEntryState {
-            name: name.to_string(),
             header_start,
+            name_len: name_bytes.len() as u16,
             dos_time,
             dos_date,
             zip64_lfh,
@@ -472,13 +500,11 @@ impl<W: Write + Seek> StoredZipWriter<W> {
 
     fn finish_streamed_file(
         &mut self,
+        name: &str,
         state: StreamedEntryState,
         actual_size: u64,
         crc32: u32,
     ) -> io::Result<()> {
-        let end_offset = self.current_offset;
-        let name_bytes = state.name.as_bytes();
-
         let (comp32, uncomp32) = if state.zip64_lfh {
             (ZIP64_U32_SENTINEL, ZIP64_U32_SENTINEL)
         } else {
@@ -490,22 +516,24 @@ impl<W: Write + Seek> StoredZipWriter<W> {
         patch12[4..8].copy_from_slice(&comp32.to_le_bytes());
         patch12[8..12].copy_from_slice(&uncomp32.to_le_bytes());
 
-        self.writer.seek(SeekFrom::Start(state.header_start + 14))?;
-        self.writer.write_all(&patch12)?;
-
-        if state.zip64_lfh {
+        let zip64_patch = if state.zip64_lfh {
             let mut patch16 = [0u8; 16];
             patch16[0..8].copy_from_slice(&actual_size.to_le_bytes());
             patch16[8..16].copy_from_slice(&actual_size.to_le_bytes());
-            self.writer
-                .seek(SeekFrom::Start(state.header_start + 30 + name_bytes.len() as u64 + 4))?;
-            self.writer.write_all(&patch16)?;
-        }
+            Some((state.header_start + 30 + state.name_len as u64 + 4, patch16))
+        } else {
+            None
+        };
 
-        self.writer.seek(SeekFrom::Start(end_offset))?;
+        // Defer LFH patching until finish() so BufWriter stays strictly sequential with zero flushes.
+        self.pending_patches.push(LfhPatch {
+            header_start: state.header_start,
+            patch12,
+            zip64_patch,
+        });
 
         self.push_cdfh(
-            name_bytes,
+            name.as_bytes(),
             crc32,
             actual_size,
             state.header_start,
@@ -523,7 +551,7 @@ impl<W: Write + Seek> StoredZipWriter<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> io::Result<(W, Option<u64>)> {
+    fn finish(mut self) -> io::Result<(AtomicFileWriter, Option<u64>)> {
         let cd_offset = self.current_offset;
         let cd_size = self.cd_buffer.len() as u64;
         self.writer.write_all(&self.cd_buffer)?;
@@ -574,6 +602,13 @@ impl<W: Write + Seek> StoredZipWriter<W> {
         self.current_offset += 22;
 
         self.writer.flush()?;
+        for patch in &self.pending_patches {
+            self.writer
+                .write_at_after_flush(patch.header_start + 14, &patch.patch12)?;
+            if let Some((off, ref patch16)) = patch.zip64_patch {
+                self.writer.write_at_after_flush(off, patch16)?;
+            }
+        }
         let truncate_to = if self.any_rollback {
             Some(self.current_offset)
         } else {
@@ -583,21 +618,21 @@ impl<W: Write + Seek> StoredZipWriter<W> {
     }
 }
 
-/// Reusable buffer pool bounded by bucket caps (~64 MiB max RSS).
-struct BufferPool {
+/// Reusable buffer pool bounded by bucket caps.
+pub(crate) struct BufferPool {
     small: Vec<Vec<u8>>,
     medium: Vec<Vec<u8>>,
 }
 
 impl BufferPool {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             small: Vec::with_capacity(64),
             medium: Vec::with_capacity(MAX_MEDIUM_POOL_BUFFERS),
         }
     }
 
-    fn acquire(&mut self, estimated_size: usize) -> Vec<u8> {
+    pub(crate) fn acquire(&mut self, estimated_size: usize) -> Vec<u8> {
         let target = estimated_size
             .clamp(4096, SMALL_FILE_THRESHOLD as usize)
             .next_power_of_two()
@@ -610,12 +645,16 @@ impl BufferPool {
                 }
                 return buf;
             }
-            if let Some(buf) = self.medium.pop() {
-                return buf;
-            }
             vec![0u8; target]
         } else {
-            if let Some(pos) = self.medium.iter().rposition(|b| b.len() >= target) {
+            if let Some(pos) = self
+                .medium
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.len() >= target)
+                .min_by_key(|(_, b)| b.len())
+                .map(|(i, _)| i)
+            {
                 return self.medium.swap_remove(pos);
             }
             if let Some(mut buf) = self.medium.pop() {
@@ -628,12 +667,14 @@ impl BufferPool {
         }
     }
 
-    fn release(&mut self, buf: Vec<u8>) {
+    pub(crate) fn release(&mut self, buf: Vec<u8>) {
         if buf.len() <= SMALL_BUF_BUCKET_LIMIT {
             if self.small.len() < MAX_SMALL_POOL_BUFFERS {
                 self.small.push(buf);
             }
-        } else if buf.len() <= SMALL_FILE_THRESHOLD as usize && self.medium.len() < MAX_MEDIUM_POOL_BUFFERS {
+        } else if buf.len() <= SMALL_FILE_THRESHOLD as usize
+            && self.medium.len() < MAX_MEDIUM_POOL_BUFFERS
+        {
             self.medium.push(buf);
         }
     }
@@ -641,7 +682,6 @@ impl BufferPool {
 
 struct SmallReadJob {
     idx: usize,
-    disk_path: PathBuf,
     estimated_size: u64,
 }
 
@@ -663,6 +703,7 @@ struct SmallReadResult {
 
 fn read_small_file_with_pool(
     job: &SmallReadJob,
+    disk_path: &Path,
     roots: &[PreNormalizedRoot],
     pool: &Mutex<BufferPool>,
     cancellation: Option<&CancellationToken>,
@@ -673,7 +714,7 @@ fn read_small_file_with_pool(
         return ReadOutcome::Cancelled;
     }
 
-    let mut file = match open_entry_read(&job.disk_path, roots) {
+    let mut file = match open_entry_read(disk_path, roots) {
         Ok(f) => f,
         Err(e) => return ReadOutcome::Skipped(e.to_string()),
     };
@@ -806,7 +847,7 @@ fn read_chunk_exact_or_eof(
 fn stream_large_file(
     entry: &DiscoveredEntry,
     roots: &[PreNormalizedRoot],
-    zip_writer: &mut StoredZipWriter<AtomicFileWriter>,
+    zip_writer: &mut StoredZipWriter,
     large_bufs: &mut Option<(Vec<u8>, Vec<u8>)>,
     chunk_size: usize,
     dos_time: u16,
@@ -835,9 +876,8 @@ fn stream_large_file(
         }
     };
 
-    let actual_est_size = file.metadata().map(|m| m.len()).unwrap_or(entry.size);
     let state =
-        zip_writer.begin_streamed_file(&entry.archive_path, actual_est_size, dos_time, dos_date)?;
+        zip_writer.begin_streamed_file(&entry.archive_path, entry.size, dos_time, dos_date)?;
 
     let (buf_a, buf_b) = large_bufs.take().unwrap_or_else(|| {
         (vec![0u8; chunk_size], vec![0u8; chunk_size])
@@ -928,7 +968,12 @@ fn stream_large_file(
                     }
                     Ok(LargeChunkMsg::Eof { buf, crc32 }) => {
                         recovered_a = Some(buf);
-                        zip_writer.finish_streamed_file(state, streamed_bytes, crc32)?;
+                        zip_writer.finish_streamed_file(
+                            &entry.archive_path,
+                            state,
+                            streamed_bytes,
+                            crc32,
+                        )?;
                         return Ok(true);
                     }
                     Ok(LargeChunkMsg::Error { buf, err }) => {
@@ -1046,6 +1091,30 @@ pub fn create_archive_from_scan_with_id(
     progress_tx: Option<crossbeam_channel::Sender<ProgressUpdate>>,
     operation_id: Option<&str>,
 ) -> Result<ArchiveResult, ArchiveError> {
+    let local_pool = Mutex::new(BufferPool::new());
+    create_archive_from_scan_with_pool(
+        sources,
+        scan_result,
+        custom_name,
+        options,
+        cancellation,
+        progress_tx,
+        operation_id,
+        &local_pool,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_archive_from_scan_with_pool(
+    sources: &[PathBuf],
+    scan_result: PreScanResult,
+    custom_name: Option<&str>,
+    options: &ZipOptions,
+    cancellation: Option<&CancellationToken>,
+    progress_tx: Option<crossbeam_channel::Sender<ProgressUpdate>>,
+    operation_id: Option<&str>,
+    shared_pool: &Mutex<BufferPool>,
+) -> Result<ArchiveResult, ArchiveError> {
     let start_time = Instant::now();
     let mut warnings = Vec::new();
 
@@ -1120,7 +1189,8 @@ pub fn create_archive_from_scan_with_id(
     reporter.send_immediate(OperationStage::Archiving, 0, 0, None);
 
     let writer_buf_size = options.buffer_size.max(AtomicFileWriter::DEFAULT_BUFFER_SIZE);
-    let mut atomic_writer = AtomicFileWriter::with_buffer_size(&target_path, writer_buf_size)?;
+    let mut atomic_writer =
+        AtomicFileWriter::with_buffer_size_existing_parent(&target_path, writer_buf_size)?;
     let estimated_archive_size = scan_result
         .total_bytes
         .saturating_add((scan_result.entries.len() as u64).saturating_mul(160))
@@ -1140,7 +1210,7 @@ pub fn create_archive_from_scan_with_id(
         })
         .clamp(1, 16);
     let max_in_flight_jobs = (num_workers * 8).clamp(16, 128);
-    let large_chunk_size = options.buffer_size.clamp(1024 * 1024, 4 * 1024 * 1024);
+    let large_chunk_size = options.buffer_size.clamp(1024 * 1024, 8 * 1024 * 1024);
 
     let mut bytes_written = 0u64;
     let mut files_archived = 0usize;
@@ -1158,10 +1228,137 @@ pub fn create_archive_from_scan_with_id(
             let (dos_time, dos_date) = dos_dt_cache.get_or_default(entry.modified, options.keep_mtime);
             zip_writer.add_directory(&entry.archive_path, dos_time, dos_date)?;
         }
+    } else if num_workers == 1 {
+        // Direct single-thread path: avoids worker thread & channel overhead on small/medium files.
+        let mut last_report_bytes = 0u64;
+        for entry in entries {
+            if let Some(token) = cancellation {
+                token.check_cancelled()?;
+            }
+            if entry.is_dir {
+                let (dos_time, dos_date) =
+                    dos_dt_cache.get_or_default(entry.modified, options.keep_mtime);
+                zip_writer.add_directory(&entry.archive_path, dos_time, dos_date)?;
+                continue;
+            }
+            let (dos_time, dos_date) =
+                dos_dt_cache.get_or_default(entry.modified, options.keep_mtime);
+            if entry.size > SMALL_FILE_THRESHOLD {
+                let archived = stream_large_file(
+                    entry,
+                    &normalized_roots,
+                    &mut zip_writer,
+                    &mut large_bufs,
+                    large_chunk_size,
+                    dos_time,
+                    dos_date,
+                    cancellation,
+                    &mut reporter,
+                    has_progress_tx,
+                    &mut bytes_written,
+                    files_archived,
+                    &mut warnings,
+                )?;
+                if archived {
+                    files_archived += 1;
+                    if has_progress_tx {
+                        last_report_bytes = bytes_written;
+                        reporter.send_throttled(
+                            OperationStage::Archiving,
+                            bytes_written,
+                            files_archived,
+                            None,
+                        );
+                    }
+                }
+                continue;
+            }
+            let job = SmallReadJob {
+                idx: 0,
+                estimated_size: entry.size,
+            };
+            match read_small_file_with_pool(
+                &job,
+                &entry.disk_path,
+                &normalized_roots,
+                shared_pool,
+                cancellation,
+            ) {
+                ReadOutcome::Ok { buf, len, crc32 } => {
+                    let write_res = match buf.as_deref() {
+                        Some(slice) => zip_writer.add_preread_file(
+                            &entry.archive_path,
+                            &slice[..len],
+                            crc32,
+                            dos_time,
+                            dos_date,
+                        ),
+                        None => zip_writer.add_preread_file(
+                            &entry.archive_path,
+                            &[],
+                            0,
+                            dos_time,
+                            dos_date,
+                        ),
+                    };
+                    if let Some(b) = buf {
+                        shared_pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .release(b);
+                    }
+                    if let Err(e) = write_res {
+                        return Err(ArchiveError::Io(e));
+                    }
+                    bytes_written += len as u64;
+                    files_archived += 1;
+                    if has_progress_tx
+                        && ((files_archived & 63) == 0
+                            || bytes_written - last_report_bytes >= 512 * 1024)
+                    {
+                        last_report_bytes = bytes_written;
+                        reporter.send_throttled(
+                            OperationStage::Archiving,
+                            bytes_written,
+                            files_archived,
+                            None,
+                        );
+                    }
+                }
+                ReadOutcome::Skipped(reason) => {
+                    let warn = ArchiveWarning::FileReadSkipped {
+                        path: entry.disk_path.clone(),
+                        reason,
+                    };
+                    tracing::warn!("{}", warn);
+                    warnings.push(warn);
+                }
+                ReadOutcome::ExceededThreshold => {
+                    let archived = stream_large_file(
+                        entry,
+                        &normalized_roots,
+                        &mut zip_writer,
+                        &mut large_bufs,
+                        large_chunk_size,
+                        dos_time,
+                        dos_date,
+                        cancellation,
+                        &mut reporter,
+                        has_progress_tx,
+                        &mut bytes_written,
+                        files_archived,
+                        &mut warnings,
+                    )?;
+                    if archived {
+                        files_archived += 1;
+                    }
+                }
+                ReadOutcome::Cancelled => return Err(ArchiveError::Cancelled),
+            }
+        }
     } else {
-        let pool = Mutex::new(BufferPool::new());
         let roots_ref = &normalized_roots;
-        let pool_ref = &pool;
+        let pool_ref = shared_pool;
 
         std::thread::scope(|s| -> Result<(), ArchiveError> {
             let (work_tx, work_rx) =
@@ -1173,8 +1370,13 @@ pub fn create_archive_from_scan_with_id(
                 let tx = done_tx.clone();
                 s.spawn(move || {
                     while let Ok(job) = rx.recv() {
-                        let outcome =
-                            read_small_file_with_pool(&job, roots_ref, pool_ref, cancellation);
+                        let outcome = read_small_file_with_pool(
+                            &job,
+                            &entries[job.idx].disk_path,
+                            roots_ref,
+                            pool_ref,
+                            cancellation,
+                        );
                         if tx.send(SmallReadResult { idx: job.idx, outcome }).is_err() {
                             break;
                         }
@@ -1216,7 +1418,6 @@ pub fn create_archive_from_scan_with_id(
                         }
                         let job = SmallReadJob {
                             idx: next_dispatch_idx,
-                            disk_path: entry.disk_path.clone(),
                             estimated_size: entry.size,
                         };
                         if work_tx.send(job).is_err() {
@@ -1402,7 +1603,6 @@ pub fn create_archive_from_scan_with_id(
                             }
                             let job = SmallReadJob {
                                 idx: next_dispatch_idx,
-                                disk_path: entry.disk_path.clone(),
                                 estimated_size: entry.size,
                             };
                             if work_tx.send(job).is_err() {
@@ -1449,22 +1649,17 @@ pub fn create_archive_from_scan_with_id(
     if let Some(len) = truncate_len {
         atomic_writer.set_len(len)?;
     }
-    let final_path = atomic_writer.commit()?;
-
-    if options.keep_mtime
-        && let Some(max_time) = scan_result.max_modified
-    {
-        let res = std::fs::File::options()
-            .write(true)
-            .open(&final_path)
-            .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(max_time)));
-        if let Err(e) = res {
-            let warn = ArchiveWarning::MetadataFailed {
-                path: final_path.clone(),
-                reason: e.to_string(),
-            };
-            warnings.push(warn);
-        }
+    let mtime = if options.keep_mtime {
+        scan_result.max_modified
+    } else {
+        None
+    };
+    let (final_path, mtime_err) = atomic_writer.commit_with_mtime(mtime)?;
+    if let Some(e) = mtime_err {
+        warnings.push(ArchiveWarning::MetadataFailed {
+            path: final_path.clone(),
+            reason: e.to_string(),
+        });
     }
 
     if options.delete_original {
