@@ -1,6 +1,5 @@
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,10 +8,8 @@ use tokio::sync::Mutex;
 
 use crate::batch::{AppEvent, EventSink};
 
-const LATEST_JSON_URL: &str =
-    "https://github.com/thatguyalpha/archive-helper/releases/latest/download/latest.json";
-const RELEASES_DOWNLOAD_BASE: &str =
-    "https://github.com/thatguyalpha/archive-helper/releases/download";
+const LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/thatguyalpha/archive-helper/releases/latest";
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,15 +40,18 @@ pub struct UpdateStatePayload {
 }
 
 #[derive(Debug, Deserialize)]
-struct RemotePlatform {
-    url: String,
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RemoteManifest {
-    version: String,
+struct GitHubRelease {
+    tag_name: String,
     #[serde(default)]
-    platforms: HashMap<String, RemotePlatform>,
+    assets: Vec<GitHubReleaseAsset>,
 }
 
 pub struct UpdaterManager {
@@ -67,9 +67,9 @@ struct UpdaterInner {
     available_version: Option<String>,
     download_percent: Option<u8>,
     error_message: Option<String>,
-    installed_url: Option<String>,
+    download_url: Option<String>,
+    expected_sha256: Option<String>,
     installed_staged_path: Option<PathBuf>,
-    portable_version_tag: Option<String>,
     portable_staged_path: Option<PathBuf>,
 }
 
@@ -89,9 +89,9 @@ impl UpdaterManager {
             available_version: None,
             download_percent: None,
             error_message: None,
-            installed_url: None,
+            download_url: None,
+            expected_sha256: None,
             installed_staged_path: None,
-            portable_version_tag: None,
             portable_staged_path: None,
         }));
 
@@ -100,7 +100,9 @@ impl UpdaterManager {
             inner,
             sink,
         };
-        mgr.start_background_poller();
+        if cfg!(not(debug_assertions)) {
+            mgr.start_background_poller();
+        }
         mgr
     }
 
@@ -201,10 +203,11 @@ pub fn is_newer_version(current: &str, remote: &str) -> Result<Option<String>, S
     }
 }
 
-pub fn parse_sha256_file(contents: &str) -> Option<String> {
-    let token = contents.split_whitespace().next()?.trim();
-    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(token.to_ascii_lowercase())
+pub fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
     } else {
         None
     }
@@ -227,14 +230,10 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Failed to create HTTP client: {e}"))
 }
 
-enum FoundKind {
-    Installed { url: String },
-    Portable { version_tag: String },
-}
-
 struct FoundUpdate {
     version: String,
-    kind: FoundKind,
+    url: String,
+    expected_sha256: Option<String>,
 }
 
 async fn check_for_update_inner(
@@ -265,16 +264,10 @@ async fn check_for_update_inner(
             guard.available_version = Some(found.version);
             guard.download_percent = None;
             guard.error_message = None;
-            match found.kind {
-                FoundKind::Installed { url } => {
-                    guard.installed_url = Some(url);
-                    guard.installed_staged_path = None;
-                }
-                FoundKind::Portable { version_tag } => {
-                    guard.portable_version_tag = Some(version_tag);
-                    guard.portable_staged_path = None;
-                }
-            }
+            guard.download_url = Some(found.url);
+            guard.expected_sha256 = found.expected_sha256;
+            guard.installed_staged_path = None;
+            guard.portable_staged_path = None;
             sink(AppEvent::UpdateState(guard.to_payload()));
             Ok(())
         }
@@ -306,81 +299,75 @@ async fn check_for_update_inner(
 async fn check_manifest(mode: InstallMode, current_version: &str) -> Result<Option<FoundUpdate>, String> {
     let client = http_client()?;
     let resp = client
-        .get(LATEST_JSON_URL)
+        .get(LATEST_RELEASE_API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
         .map_err(|e| format!("Update check failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("Update manifest returned HTTP {}", resp.status()));
+        return Err(format!("Update check returned HTTP {}", resp.status()));
     }
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("Failed to read update manifest: {e}"))?;
-    let manifest: RemoteManifest =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid update manifest: {e}"))?;
-    match is_newer_version(current_version, &manifest.version)? {
-        Some(ver) => match mode {
-            InstallMode::Installed => {
-                let platform = manifest
-                    .platforms
-                    .get("windows-x86_64")
-                    .ok_or_else(|| "Missing windows-x86_64 installer URL".to_string())?;
-                Ok(Some(FoundUpdate {
-                    version: ver,
-                    kind: FoundKind::Installed {
-                        url: platform.url.clone(),
-                    },
-                }))
-            }
-            InstallMode::Portable => Ok(Some(FoundUpdate {
-                version: ver.clone(),
-                kind: FoundKind::Portable {
-                    version_tag: format!("v{ver}"),
-                },
-            })),
-        },
-        None => Ok(None),
-    }
+        .map_err(|e| format!("Failed to read update release metadata: {e}"))?;
+    let release: GitHubRelease = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid update release metadata: {e}"))?;
+    select_update_from_release(mode, current_version, &release)
+}
+
+fn select_update_from_release(
+    mode: InstallMode,
+    current_version: &str,
+    release: &GitHubRelease,
+) -> Result<Option<FoundUpdate>, String> {
+    let Some(ver) = is_newer_version(current_version, &release.tag_name)? else {
+        return Ok(None);
+    };
+
+    let asset = match mode {
+        InstallMode::Installed => release
+            .assets
+            .iter()
+            .find(|a| a.name.ends_with("-setup.exe"))
+            .ok_or_else(|| "Missing Windows installer asset in release".to_string())?,
+        InstallMode::Portable => release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("ArchiveHelper.exe"))
+            .ok_or_else(|| "Missing ArchiveHelper.exe asset in release".to_string())?,
+    };
+
+    Ok(Some(FoundUpdate {
+        version: ver,
+        url: asset.browser_download_url.clone(),
+        expected_sha256: asset.digest.as_deref().and_then(parse_sha256_digest),
+    }))
 }
 
 async fn download_update_inner(
     inner: &Arc<Mutex<UpdaterInner>>,
     sink: &EventSink,
 ) -> Result<(), String> {
-    enum DownloadTarget {
-        Installed { url: String },
-        Portable { version_tag: String },
-    }
-
-    let target = {
+    let (mode, url, expected_sha256) = {
         let mut guard = inner.lock().await;
         if matches!(guard.status, UpdateStatus::Downloaded | UpdateStatus::Downloading) {
             return Ok(());
         }
-        let target = match guard.mode {
-            InstallMode::Installed => {
-                let Some(url) = guard.installed_url.clone() else {
-                    return Err("No update available to download".to_string());
-                };
-                DownloadTarget::Installed { url }
-            }
-            InstallMode::Portable => {
-                let Some(version_tag) = guard.portable_version_tag.clone() else {
-                    return Err("No portable update available to download".to_string());
-                };
-                DownloadTarget::Portable { version_tag }
-            }
+        let Some(url) = guard.download_url.clone() else {
+            return Err("No update available to download".to_string());
         };
+        let mode = guard.mode;
+        let expected_sha256 = guard.expected_sha256.clone();
         guard.status = UpdateStatus::Downloading;
         guard.download_percent = Some(0);
         guard.error_message = None;
         sink(AppEvent::UpdateState(guard.to_payload()));
-        target
+        (mode, url, expected_sha256)
     };
 
-    match target {
-        DownloadTarget::Installed { url } => {
+    match mode {
+        InstallMode::Installed => {
             let res = download_installer(inner, sink, &url).await;
             let mut guard = inner.lock().await;
             match res {
@@ -402,8 +389,8 @@ async fn download_update_inner(
                 }
             }
         }
-        DownloadTarget::Portable { version_tag } => {
-            let res = download_portable_exe(inner, sink, &version_tag).await;
+        InstallMode::Portable => {
+            let res = download_portable_exe(inner, sink, &url, expected_sha256.as_deref()).await;
             let mut guard = inner.lock().await;
             match res {
                 Ok(staged_path) => {
@@ -476,7 +463,8 @@ async fn download_installer(
 async fn download_portable_exe(
     inner: &Arc<Mutex<UpdaterInner>>,
     sink: &EventSink,
-    version_tag: &str,
+    exe_url: &str,
+    expected_sha256: Option<&str>,
 ) -> Result<PathBuf, String> {
     let exe_path =
         std::env::current_exe().map_err(|e| format!("Failed to locate executable: {e}"))?;
@@ -484,26 +472,8 @@ async fn download_portable_exe(
         .ok_or_else(|| "Failed to resolve staging path".to_string())?;
 
     let client = http_client()?;
-    let sha_url = format!("{RELEASES_DOWNLOAD_BASE}/{version_tag}/ArchiveHelper.exe.sha256");
-    let exe_url = format!("{RELEASES_DOWNLOAD_BASE}/{version_tag}/ArchiveHelper.exe");
-
-    let sha_resp = client
-        .get(&sha_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch checksum: {e}"))?;
-    if !sha_resp.status().is_success() {
-        return Err(format!("Checksum fetch returned HTTP {}", sha_resp.status()));
-    }
-    let sha_text = sha_resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read checksum: {e}"))?;
-    let expected_sha = parse_sha256_file(&sha_text)
-        .ok_or_else(|| "Invalid SHA-256 checksum file".to_string())?;
-
     let mut resp = client
-        .get(&exe_url)
+        .get(exe_url)
         .send()
         .await
         .map_err(|e| format!("Download failed: {e}"))?;
@@ -555,11 +525,13 @@ async fn download_portable_exe(
         return Err(err);
     }
 
-    let actual_sha = format_sha256_hex(&hasher.finalize());
-    if actual_sha != expected_sha {
-        drop(file);
-        let _ = std::fs::remove_file(&new_path);
-        return Err("Downloaded executable failed SHA-256 verification".to_string());
+    if let Some(expected_sha) = expected_sha256 {
+        let actual_sha = format_sha256_hex(&hasher.finalize());
+        if actual_sha != expected_sha {
+            drop(file);
+            let _ = std::fs::remove_file(&new_path);
+            return Err("Downloaded executable failed SHA-256 verification".to_string());
+        }
     }
 
     Ok(new_path)
@@ -648,17 +620,56 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_sha256_file() {
+    fn test_parse_sha256_digest() {
         let hash = "a".repeat(64);
         assert_eq!(
-            parse_sha256_file(&format!("{hash}  ArchiveHelper.exe\n")),
+            parse_sha256_digest(&format!("sha256:{hash}")),
             Some(hash.clone())
         );
         assert_eq!(
-            parse_sha256_file(&format!("  {} \r\n", hash.to_uppercase())),
+            parse_sha256_digest(&format!("  {} \r\n", hash.to_uppercase())),
             Some(hash)
         );
-        assert_eq!(parse_sha256_file("not-a-hash"), None);
+        assert_eq!(parse_sha256_digest("not-a-hash"), None);
+    }
+
+    #[test]
+    fn test_select_update_from_release() {
+        let release = GitHubRelease {
+            tag_name: "v0.4.2".to_string(),
+            assets: vec![
+                GitHubReleaseAsset {
+                    name: "ArchiveHelper.exe".to_string(),
+                    browser_download_url: "https://example.com/ArchiveHelper.exe".to_string(),
+                    digest: Some(format!("sha256:{}", "b".repeat(64))),
+                },
+                GitHubReleaseAsset {
+                    name: "ArchiveHelper_0.4.2_x64-setup.exe".to_string(),
+                    browser_download_url: "https://example.com/setup.exe".to_string(),
+                    digest: Some(format!("sha256:{}", "c".repeat(64))),
+                },
+            ],
+        };
+
+        let installed = select_update_from_release(InstallMode::Installed, "0.4.1", &release)
+            .unwrap()
+            .unwrap();
+        assert_eq!(installed.version, "0.4.2");
+        assert_eq!(installed.url, "https://example.com/setup.exe");
+        assert_eq!(installed.expected_sha256, Some("c".repeat(64)));
+
+        let portable = select_update_from_release(InstallMode::Portable, "0.4.1", &release)
+            .unwrap()
+            .unwrap();
+        assert_eq!(portable.version, "0.4.2");
+        assert_eq!(portable.url, "https://example.com/ArchiveHelper.exe");
+        assert_eq!(portable.expected_sha256, Some("b".repeat(64)));
+
+        assert!(
+            select_update_from_release(InstallMode::Portable, "0.4.2", &release)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -145,12 +145,6 @@ jobs:
         if: steps.decide.outputs.release == 'true'
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Tauri CLI
-        if: steps.decide.outputs.release == 'true'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: tauri-cli
-
       - name: Stamp release version
         if: steps.decide.outputs.release == 'true'
         shell: pwsh
@@ -166,9 +160,6 @@ jobs:
       - name: Build NSIS installer and release executable
         if: steps.decide.outputs.release == 'true'
         shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.version.outputs.version }}'
@@ -190,51 +181,6 @@ jobs:
           & $makensisPath "/DVERSION=$version" "/DSRC_EXE=..\..\target\release\ArchiveHelper.exe" "/DOUT_FILE=$outExe" "/DICON_PATH=icons\icon.ico" 'crates/archive-helper-gui/installer.nsi'
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
 
-          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-            cargo tauri signer sign $outExe
-            if ($LASTEXITCODE -ne 0) { throw "tauri signer sign failed with exit code $LASTEXITCODE" }
-          } else {
-            throw "TAURI_SIGNING_PRIVATE_KEY is missing"
-          }
-
-      - name: Prepare updater manifest and portable checksum
-        if: steps.decide.outputs.release == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = '${{ steps.version.outputs.version }}'
-          $repo = '${{ github.repository }}'
-
-          $exePath = 'target/release/ArchiveHelper.exe'
-          if (-not (Test-Path $exePath)) { throw "Missing $exePath" }
-          $sha = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLower()
-          $shaPath = Join-Path (Resolve-Path 'target/release').Path 'ArchiveHelper.exe.sha256'
-          [System.IO.File]::WriteAllText($shaPath, "$sha  ArchiveHelper.exe")
-
-          $setupExe = Get-ChildItem 'target/release/bundle/nsis' -Filter '*-setup.exe' | Select-Object -First 1
-          $setupSig = Get-ChildItem 'target/release/bundle/nsis' -Filter '*-setup.exe.sig' | Select-Object -First 1
-          if (-not $setupExe -or -not $setupSig) {
-            throw 'Missing NSIS installer or signature artifact'
-          }
-
-          $sigContent = ([System.IO.File]::ReadAllText($setupSig.FullName)).Trim()
-          $pubDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-          $downloadUrl = "https://github.com/$repo/releases/download/v$version/$($setupExe.Name)"
-
-          $manifest = @{
-            version = $version
-            notes = "Release v$version"
-            pub_date = $pubDate
-            platforms = @{
-              'windows-x86_64' = @{
-                signature = $sigContent
-                url = $downloadUrl
-              }
-            }
-          }
-          $manifestPath = Join-Path (Resolve-Path 'target/release').Path 'latest.json'
-          [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5))
-
       - name: Create GitHub Release and attach artifacts
         if: steps.decide.outputs.release == 'true'
         uses: softprops/action-gh-release@v2
@@ -243,10 +189,7 @@ jobs:
           name: v${{ steps.version.outputs.version }}
           files: |
             target/release/bundle/nsis/*-setup.exe
-            target/release/bundle/nsis/*-setup.exe.sig
-            target/release/latest.json
             target/release/ArchiveHelper.exe
-            target/release/ArchiveHelper.exe.sha256
           generate_release_notes: true
 
       - name: Summary
