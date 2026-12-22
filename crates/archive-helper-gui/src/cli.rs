@@ -18,7 +18,7 @@ enum BenchMode {
 }
 
 #[derive(Debug)]
-struct CliConfig {
+pub struct CliConfig {
     bench: bool,
     all_children: bool,
     dir: PathBuf,
@@ -126,16 +126,31 @@ OPTIONS:
     );
 }
 
-fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
+#[derive(Debug)]
+pub enum LaunchMode {
+    MainGui,
+    QuickOpen(Vec<PathBuf>),
+    Bench(CliConfig),
+}
+
+fn parse_args(args: &[String]) -> Result<LaunchMode, String> {
     if args.len() <= 1 {
-        return Ok(None);
+        return Ok(LaunchMode::MainGui);
     }
 
     let mut cfg = CliConfig::default();
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut after_double_dash = false;
     let mut i = 1;
     while i < args.len() {
         let arg = args[i].as_str();
+        if after_double_dash {
+            positional.push(PathBuf::from(arg));
+            i += 1;
+            continue;
+        }
         match arg {
+            "--" => after_double_dash = true,
             "-h" | "--help" | "-?" => {
                 print_help();
                 std::process::exit(0);
@@ -213,17 +228,28 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
                     .max(1);
             }
             other if !other.starts_with('-') => {
-                cfg.dir = PathBuf::from(other);
+                let p = PathBuf::from(other);
+                cfg.dir = p.clone();
+                positional.push(p);
             }
             other => return Err(format!("Unknown argument: {}", other)),
         }
         i += 1;
     }
 
-    if !cfg.bench {
-        return Ok(None);
+    if cfg.bench {
+        return Ok(LaunchMode::Bench(cfg));
     }
-    Ok(Some(cfg))
+
+    let archives: Vec<PathBuf> = positional
+        .into_iter()
+        .filter(|p| p.is_file() && archive_helper_core::is_supported_archive_path(p))
+        .collect();
+    if !archives.is_empty() {
+        return Ok(LaunchMode::QuickOpen(archives));
+    }
+
+    Ok(LaunchMode::MainGui)
 }
 
 fn fmt_gib(bytes: u64) -> f64 {
@@ -579,22 +605,46 @@ fn execute_bench(cfg: CliConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns `Some(exit_code)` when CLI mode handled the invocation, or `None` to start the GUI.
-pub fn maybe_run_cli() -> Option<i32> {
+/// Resolves CLI arguments into either a bench run (returning exit code), Quick-Open paths, or MainGui.
+pub fn resolve_launch_mode() -> Result<Option<Vec<PathBuf>>, i32> {
     let args: Vec<String> = std::env::args().collect();
     match parse_args(&args) {
-        Ok(None) => None,
-        Ok(Some(cfg)) => match execute_bench(cfg) {
-            Ok(()) => Some(0),
+        Ok(LaunchMode::MainGui) => Ok(None),
+        Ok(LaunchMode::QuickOpen(paths)) => Ok(Some(paths)),
+        Ok(LaunchMode::Bench(cfg)) => match execute_bench(cfg) {
+            Ok(()) => Err(0),
             Err(e) => {
                 eprintln!("Benchmark error: {}", e);
-                Some(1)
+                Err(1)
             }
         },
         Err(e) => {
             eprintln!("Argument error: {}", e);
             print_help();
-            Some(2)
+            Err(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_args_modes() {
+        let main_args = vec!["ArchiveHelper.exe".to_string()];
+        assert!(matches!(parse_args(&main_args).unwrap(), LaunchMode::MainGui));
+
+        let bench_args = vec!["ArchiveHelper.exe".to_string(), "-bench".to_string()];
+        assert!(matches!(parse_args(&bench_args).unwrap(), LaunchMode::Bench(_)));
+
+        let tmp = std::env::temp_dir().join(format!("ah_cli_test_{}.zip", std::process::id()));
+        std::fs::write(&tmp, b"PK\x03\x04stub").unwrap();
+        let qo_args = vec!["ArchiveHelper.exe".to_string(), tmp.to_string_lossy().into_owned()];
+        match parse_args(&qo_args).unwrap() {
+            LaunchMode::QuickOpen(paths) => assert_eq!(paths, vec![tmp.clone()]),
+            other => panic!("Expected QuickOpen, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }
