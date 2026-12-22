@@ -26,6 +26,7 @@ pub enum HitTarget {
     ChkKeepMtimeUnzip,
     GlobalProgress,
     BtnUpdate,
+    BtnSettings,
     BtnUnitMode,
     BtnAdmin,
     BtnAlwaysOnTop,
@@ -371,7 +372,8 @@ pub const BTN_EXIT_RECT: D2D_RECT_F = rect(598.0, 260.0, 634.0, 296.0);
 pub const BTN_ALWAYS_ON_TOP_RECT: D2D_RECT_F = rect(556.0, 260.0, 592.0, 296.0);
 pub const BTN_ADMIN_RECT: D2D_RECT_F = rect(514.0, 260.0, 550.0, 296.0);
 pub const BTN_UNIT_MODE_RECT: D2D_RECT_F = rect(472.0, 260.0, 508.0, 296.0);
-pub const BTN_UPDATE_RECT: D2D_RECT_F = rect(430.0, 260.0, 466.0, 296.0);
+pub const BTN_SETTINGS_RECT: D2D_RECT_F = rect(430.0, 260.0, 466.0, 296.0);
+pub const BTN_UPDATE_RECT: D2D_RECT_F = rect(388.0, 260.0, 424.0, 296.0);
 
 pub fn single_zip_modal_rects(show_error: bool) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
     let w = 360.0;

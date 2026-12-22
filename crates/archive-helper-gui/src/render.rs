@@ -31,8 +31,8 @@ use crate::svg_path::build_svg_path_geometry;
 use crate::ui_types::{
     format_bytes, portable_modal_rects, rect, rgb, rgba, single_zip_modal_rects, CheckboxId,
     CheckboxLayout, DragHighlight, HitTarget, UiState, BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT,
-    BTN_EXIT_RECT, BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_UNIT_MODE_RECT,
-    BTN_UPDATE_RECT, DROP_UNZIP_RECT, DROP_ZIP_RECT, WINDOW_HEIGHT,
+    BTN_EXIT_RECT, BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_SETTINGS_RECT,
+    BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT, DROP_UNZIP_RECT, DROP_ZIP_RECT, WINDOW_HEIGHT,
     WINDOW_WIDTH,
 };
 use crate::updater::UpdateStatus;
@@ -51,6 +51,7 @@ const UPDATE_RESTART_ARC_SVG: &str = "M 21,12 A 9,9 0 1 1 12,3 C 14.52,3 16.93,4
 const UPDATE_RESTART_ARROW_SVG: &str = "M 21,3 L 21,8 L 16,8";
 const UPDATE_CHECK_SVG: &str = "M 20,6 L 9,17 L 4,12";
 const FOLLOW_CROSSHAIR_SVG: &str = "M 8,1 L 8,4 M 8,12 L 8,15 M 1,8 L 4,8 M 12,8 L 15,8";
+const GEAR_SVG: &str = "M 12,15 A 3,3 0 1 0 12,9 A 3,3 0 1 0 12,15 Z M 19.4,15 A 1.65,1.65 0 0 0 19.73,16.82 L 19.79,16.88 A 2,2 0 1 1 16.96,19.71 L 16.9,19.65 A 1.65,1.65 0 0 0 15.08,19.32 A 1.65,1.65 0 0 0 14,20.85 L 14,21 A 2,2 0 1 1 10,21 L 10,20.91 A 1.65,1.65 0 0 0 8.91,19.4 A 1.65,1.65 0 0 0 7.09,19.73 L 7.03,19.79 A 2,2 0 1 1 4.2,16.96 L 4.26,16.9 A 1.65,1.65 0 0 0 4.59,15.08 A 1.65,1.65 0 0 0 3.06,14 L 3,14 A 2,2 0 1 1 3,10 L 3.09,10 A 1.65,1.65 0 0 0 4.6,8.91 A 1.65,1.65 0 0 0 4.27,7.09 L 4.21,7.03 A 2,2 0 1 1 7.04,4.2 L 7.1,4.26 A 1.65,1.65 0 0 0 8.92,4.59 L 9,4.59 A 1.65,1.65 0 0 0 10,3.08 L 10,3 A 2,2 0 1 1 14,3 L 14,3.09 A 1.65,1.65 0 0 0 15.08,4.6 A 1.65,1.65 0 0 0 16.9,4.27 L 16.96,4.21 A 2,2 0 1 1 19.79,7.04 L 19.73,7.1 A 1.65,1.65 0 0 0 19.4,8.92 L 19.4,9 A 1.65,1.65 0 0 0 20.92,10 L 21,10 A 2,2 0 1 1 21,14 L 20.91,14 A 1.65,1.65 0 0 0 19.4,15 Z";
 
 fn identity_matrix() -> Matrix3x2 {
     Matrix3x2 {
@@ -103,6 +104,7 @@ pub struct Renderer {
     geom_update_restart_arrow: ID2D1PathGeometry,
     geom_update_check: ID2D1PathGeometry,
     geom_follow: ID2D1PathGeometry,
+    geom_gear: ID2D1PathGeometry,
 
     fmt_card_label: IDWriteTextFormat,
     fmt_checkbox: IDWriteTextFormat,
@@ -290,6 +292,7 @@ impl Renderer {
                 )?,
                 geom_update_check: build_svg_path_geometry(&d2d_factory, UPDATE_CHECK_SVG)?,
                 geom_follow: build_svg_path_geometry(&d2d_factory, FOLLOW_CROSSHAIR_SVG)?,
+                geom_gear: build_svg_path_geometry(&d2d_factory, GEAR_SVG)?,
                 d2d_factory,
                 dwrite_factory,
                 rt: None,
@@ -718,9 +721,9 @@ impl Renderer {
         // Counter & summary text
         let mut text_x = 74.0;
         let max_text_right = if state.update_button_visible() {
-            422.0
+            380.0
         } else {
-            464.0
+            422.0
         };
         if !state.counter_text.is_empty() {
             let w = self.measure_text_width(&self.fmt_counter, &state.counter_text);
@@ -759,6 +762,7 @@ impl Renderer {
         if state.update_button_visible() {
             self.draw_update_button(rt, brush, state);
         }
+        self.draw_settings_button(rt, brush, state);
         self.draw_unit_button(rt, brush, state);
         self.draw_admin_button(rt, brush, state);
         self.draw_aot_button(rt, brush, state);
@@ -905,6 +909,33 @@ impl Renderer {
             }
             _ => {}
         }
+    }
+
+    unsafe fn draw_settings_button(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &UiState,
+    ) {
+        let hovered = self.draw_utility_bg(
+            rt,
+            brush,
+            state,
+            HitTarget::BtnSettings,
+            BTN_SETTINGS_RECT,
+            true,
+        );
+        let fg = if hovered { rgb(0xFFFFFF) } else { rgb(0xDDDDDD) };
+        self.draw_svg_stroke(
+            rt,
+            brush,
+            &self.geom_gear,
+            (0.0, 0.0, 24.0, 24.0),
+            centered_box(BTN_SETTINGS_RECT, 18.0, 18.0, 0.0, 0.0),
+            fg,
+            1.9,
+            &self.round_stroke,
+        );
     }
 
     unsafe fn draw_unit_button(
