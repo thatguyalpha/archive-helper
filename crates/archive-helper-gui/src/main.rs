@@ -6,6 +6,7 @@ mod default_apps_win;
 mod drop_target;
 mod icon_cache;
 mod managers;
+mod quick_open;
 mod render;
 mod settings;
 mod svg_path;
@@ -1471,9 +1472,10 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn main() {
-    if let Some(code) = cli::maybe_run_cli() {
-        std::process::exit(code);
-    }
+    let quick_open_paths = match cli::resolve_launch_mode() {
+        Ok(paths) => paths,
+        Err(code) => std::process::exit(code),
+    };
 
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("ArchiveHelper encountered a fatal error:\n\n{}\n", info);
@@ -1491,6 +1493,11 @@ fn main() {
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    if let Some(paths) = quick_open_paths {
+        quick_open::run_quick_open_window(paths);
+        return;
     }
 
     let settings = AppSettings::load();
