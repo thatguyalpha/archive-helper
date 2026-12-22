@@ -50,9 +50,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, LR_DEFAULTCOLOR,
     MB_ICONERROR, MB_OK, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
-    WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
 };
 use windows_core::{w, HSTRING, PCWSTR};
 
@@ -101,6 +102,7 @@ struct AppController {
     updater: Option<UpdaterManager>,
     cancel_token: Option<Arc<CancellationToken>>,
     tracking_mouse: bool,
+    active_right_target: HitTarget,
     anim_timer_active: bool,
     icon_small: Option<HICON>,
     icon_big: Option<HICON>,
@@ -1414,6 +1416,45 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_RBUTTONDOWN => {
+            let should_capture = {
+                let mut ctrl = cell.borrow_mut();
+                let (x, y) = ctrl.dip_from_lparam(lparam);
+                let target = ctrl.hit_test(x, y);
+                let capture = matches!(target, HitTarget::BtnFolderZip | HitTarget::BtnFolderUnzip);
+                ctrl.active_right_target = if capture { target } else { HitTarget::None };
+                capture
+            };
+            if should_capture {
+                SetCapture(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let active_right = {
+                let mut ctrl = cell.borrow_mut();
+                let active = ctrl.active_right_target;
+                ctrl.active_right_target = HitTarget::None;
+                if active != HitTarget::None {
+                    let (x, y) = ctrl.dip_from_lparam(lparam);
+                    if ctrl.hit_test(x, y) == active {
+                        let cleared = match active {
+                            HitTarget::BtnFolderZip => ctrl.state.custom_zip_dest.take().is_some(),
+                            HitTarget::BtnFolderUnzip => ctrl.state.custom_unzip_dest.take().is_some(),
+                            _ => false,
+                        };
+                        if cleared {
+                            ctrl.request_repaint();
+                        }
+                    }
+                }
+                active
+            };
+            if active_right != HitTarget::None {
+                let _ = ReleaseCapture();
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEWHEEL => {
             let mut ctrl = cell.borrow_mut();
             if ctrl.state.popup_open || ctrl.state.popup_alpha > 0.05 {
@@ -1677,6 +1718,7 @@ fn main() {
             updater: None,
             cancel_token: None,
             tracking_mouse: false,
+            active_right_target: HitTarget::None,
             anim_timer_active: false,
             icon_small,
             icon_big,
@@ -1737,7 +1779,11 @@ mod tests {
         (style & WS_VISIBLE.0) != 0
     }
 
-    fn create_test_window_with_aot(always_on_top: bool, single_folder_zip: bool) -> (HWND, *mut RefCell<AppController>, mpsc::Sender<AppEvent>) {
+    fn make_lparam(x: i32, y: i32) -> LPARAM {
+        LPARAM((((y as u32) & 0xFFFF) << 16 | ((x as u32) & 0xFFFF)) as isize)
+    }
+
+    fn create_test_window(always_on_top: bool, single_folder_zip: bool) -> (HWND, *mut RefCell<AppController>, mpsc::Sender<AppEvent>) {
         unsafe {
             let hinstance = GetModuleHandleW(None).unwrap();
             let class_name = w!("ArchiveHelperTestWindowClass");
@@ -1754,6 +1800,7 @@ mod tests {
             };
             RegisterClassExW(&wc);
 
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let ex_style = if always_on_top {
                 WS_EX_APPWINDOW | WS_EX_TOPMOST
             } else {
@@ -1763,7 +1810,7 @@ mod tests {
                 ex_style,
                 class_name,
                 w!("Archive Helper Test"),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                style,
                 0,
                 0,
                 670,
@@ -1798,6 +1845,7 @@ mod tests {
                 updater: None,
                 cancel_token: None,
                 tracking_mouse: false,
+                active_right_target: HitTarget::None,
                 anim_timer_active: false,
                 icon_small: None,
                 icon_big: None,
@@ -1808,26 +1856,28 @@ mod tests {
         }
     }
 
-    fn create_test_window(single_folder_zip: bool) -> (HWND, *mut RefCell<AppController>, mpsc::Sender<AppEvent>) {
-        create_test_window_with_aot(false, single_folder_zip)
+    fn destroy_test_window(hwnd: HWND) {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]
     fn test_always_on_top_ex_style_on_create() {
-        let (hwnd_on, _, _) = create_test_window_with_aot(true, false);
+        let (hwnd_on, _, _) = create_test_window(true, false);
         let ex_on = unsafe { GetWindowLongW(hwnd_on, GWL_EXSTYLE) } as u32;
         assert_ne!(ex_on & WS_EX_TOPMOST.0, 0, "expected WS_EX_TOPMOST when always_on_top=true");
-        unsafe { let _ = DestroyWindow(hwnd_on); }
+        destroy_test_window(hwnd_on);
 
-        let (hwnd_off, _, _) = create_test_window_with_aot(false, false);
+        let (hwnd_off, _, _) = create_test_window(false, false);
         let ex_off = unsafe { GetWindowLongW(hwnd_off, GWL_EXSTYLE) } as u32;
         assert_eq!(ex_off & WS_EX_TOPMOST.0, 0, "expected no WS_EX_TOPMOST when always_on_top=false");
-        unsafe { let _ = DestroyWindow(hwnd_off); }
+        destroy_test_window(hwnd_off);
     }
 
     #[test]
     fn test_drag_drop_single_zip_modal_no_refcell_panic() {
-        let (hwnd, ptr, tx) = create_test_window(true);
+        let (hwnd, ptr, tx) = create_test_window(false, true);
         let test_dir = std::path::Path::new(r"D:\!ARCHIVEHELPERTESTING");
         let paths: Vec<String> = if test_dir.exists() {
             std::fs::read_dir(test_dir)
@@ -1847,23 +1897,69 @@ mod tests {
         .unwrap();
 
         unsafe {
+            // Dispatches AppEvent::DragDrop -> OpenEdit -> ShowWindow/SetFocus -> WM_CTLCOLOREDIT
             SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
 
             let edit_hwnd = (*ptr).borrow().edit_hwnd.expect("edit control should be created");
             assert!(has_visible_style(edit_hwnd), "edit control should be visible");
             assert!((*ptr).borrow().state.single_zip_modal.visible);
 
+            // Verify invalid name re-opens edit without RefCell panic
             let bad = HSTRING::from("bad/name");
             let _ = SetWindowTextW(edit_hwnd, &bad);
             SendMessageW(hwnd, WM_APP_MODAL_SUBMIT, Some(WPARAM(0)), Some(LPARAM(0)));
             assert!((*ptr).borrow().state.single_zip_modal.show_validation_error);
             assert!(has_visible_style(edit_hwnd));
 
+            // Verify Escape closes modal cleanly without RefCell panic
             SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), Some(LPARAM(0)));
             assert!(!(*ptr).borrow().state.single_zip_modal.visible);
             assert!(!has_visible_style(edit_hwnd));
-
-            let _ = DestroyWindow(hwnd);
         }
+
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn test_right_click_clears_custom_destinations() {
+        let (hwnd, ptr, _) = create_test_window(false, false);
+        unsafe {
+            let scale = (*ptr).borrow().dpi_scale();
+            let lp_zip = make_lparam((282.0 * scale).round() as i32, (56.0 * scale).round() as i32);
+            let lp_unzip = make_lparam((372.0 * scale).round() as i32, (56.0 * scale).round() as i32);
+            let lp_card = make_lparam((150.0 * scale).round() as i32, (130.0 * scale).round() as i32);
+
+            {
+                let mut ctrl = (*ptr).borrow_mut();
+                ctrl.state.custom_zip_dest = Some(r"C:\OutZip".to_string());
+                ctrl.state.custom_unzip_dest = Some(r"C:\OutUnzip".to_string());
+            }
+
+            // Right-clicking outside does not clear either destination
+            SendMessageW(hwnd, WM_RBUTTONDOWN, Some(WPARAM(0)), Some(lp_card));
+            SendMessageW(hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(lp_card));
+            assert!((*ptr).borrow().state.custom_zip_dest.is_some());
+            assert!((*ptr).borrow().state.custom_unzip_dest.is_some());
+
+            // Pressing on zip button and releasing outside does not clear
+            SendMessageW(hwnd, WM_RBUTTONDOWN, Some(WPARAM(0)), Some(lp_zip));
+            SendMessageW(hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(lp_card));
+            assert!((*ptr).borrow().state.custom_zip_dest.is_some());
+            assert!((*ptr).borrow().state.custom_unzip_dest.is_some());
+
+            // Right-clicking zip folder button clears only zip destination
+            SendMessageW(hwnd, WM_RBUTTONDOWN, Some(WPARAM(0)), Some(lp_zip));
+            SendMessageW(hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(lp_zip));
+            assert!((*ptr).borrow().state.custom_zip_dest.is_none());
+            assert!((*ptr).borrow().state.custom_unzip_dest.is_some());
+
+            // Right-clicking unzip folder button clears unzip destination
+            SendMessageW(hwnd, WM_RBUTTONDOWN, Some(WPARAM(0)), Some(lp_unzip));
+            SendMessageW(hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(lp_unzip));
+            assert!((*ptr).borrow().state.custom_zip_dest.is_none());
+            assert!((*ptr).borrow().state.custom_unzip_dest.is_none());
+        }
+
+        destroy_test_window(hwnd);
     }
 }
