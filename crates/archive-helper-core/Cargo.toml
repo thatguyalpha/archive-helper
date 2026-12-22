@@ -18,5 +18,12 @@ thiserror = "2.0.21"
 time = "0.3.55"
 tracing = "0.1.44"
 walkdir = "2.5.0"
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
-zip = { version = "9.0.3", default-features = false, features = ["deflate", "time"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security"] }
+zip = { version = "9.0.3", default-features = false, features = ["deflate", "time", "aes-crypto"] }
+tar = "0.4"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+xz2 = "0.1"
+zstd = "0.14"
+sevenz-rust2 = { version = "0.28", features = ["aes256"] }
+unrar = "0.5"

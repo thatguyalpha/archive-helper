@@ -4,6 +4,7 @@ pub mod error;
 pub mod extract;
 pub mod fs;
 pub mod journal;
+pub mod multi_extract;
 pub mod progress;
 pub mod scanner;
 pub mod zip;
@@ -16,6 +17,10 @@ pub use batch::{
 pub use error::{ArchiveError, ArchiveWarning};
 pub use extract::{
     ExtractResult, UnzipOptions, extract_archive, extract_archive_with_id, inspect_zip,
+};
+pub use multi_extract::{
+    ArchiveFormat, archive_display_stem, detect_archive_format, inspect_archive,
+    is_supported_archive_path,
 };
 pub use fs::{
     filter_redundant_sources, is_same_or_child_path, normalize_extended_path, open_resilient_read,
