@@ -29,14 +29,11 @@ RequestExecutionLevel user
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-Section "Install"
-  SetOutPath "$INSTDIR"
-
-  ; Wait briefly if a running ArchiveHelper instance is exiting during an update
+Function WaitAndDeleteOldExe
   StrCpy $0 0
   retry_delete:
     ClearErrors
-    IfFileExists "$INSTDIR\ArchiveHelper.exe" 0 +3
+    IfFileExists "$INSTDIR\ArchiveHelper.exe" 0 done_delete
     Delete "$INSTDIR\ArchiveHelper.exe"
     IfErrors 0 done_delete
     IntOp $0 $0 + 1
@@ -44,6 +41,13 @@ Section "Install"
     Sleep 200
     Goto retry_delete
   done_delete:
+FunctionEnd
+
+Section "Install"
+  SetOutPath "$INSTDIR"
+
+  ; Wait briefly if a running ArchiveHelper instance is exiting during an update
+  Call WaitAndDeleteOldExe
 
   File /oname=ArchiveHelper.exe "${SRC_EXE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
