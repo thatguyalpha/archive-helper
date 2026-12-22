@@ -2,7 +2,10 @@
 
 mod batch;
 mod cli;
+mod default_apps_win;
 mod drop_target;
+mod icon_cache;
+mod managers;
 mod render;
 mod settings;
 mod svg_path;
@@ -62,7 +65,8 @@ use settings::AppSettings;
 use ui_types::{
     format_bytes, portable_modal_rects, pt_in_rect, single_zip_modal_rects, DragHighlight,
     HitTarget, QueueItemState, UiState, BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT, BTN_EXIT_RECT,
-    BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT,
+    BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_SETTINGS_RECT, BTN_UNIT_MODE_RECT,
+    BTN_UPDATE_RECT,
     DROP_UNZIP_RECT, DROP_ZIP_RECT, GLOBAL_PROGRESS_RECT, WINDOW_HEIGHT, WINDOW_WIDTH,
 };
 use updater::{InstallMode, UpdateStatus, UpdaterManager};
@@ -254,6 +258,9 @@ impl AppController {
         }
         if self.state.update_button_visible() && pt_in_rect(&BTN_UPDATE_RECT, x, y) {
             return HitTarget::BtnUpdate;
+        }
+        if pt_in_rect(&BTN_SETTINGS_RECT, x, y) {
+            return HitTarget::BtnSettings;
         }
         if pt_in_rect(&BTN_UNIT_MODE_RECT, x, y) {
             return HitTarget::BtnUnitMode;
@@ -1018,6 +1025,7 @@ impl AppController {
                     let _ = x;
                 }
             }
+            HitTarget::BtnSettings => {}
             HitTarget::BtnUnitMode => {
                 self.state.settings.use_binary_units = !self.state.settings.use_binary_units;
                 self.state.settings.save();
@@ -1048,6 +1056,7 @@ impl AppController {
                 if let Some(token) = &self.cancel_token {
                     token.cancel();
                 }
+                default_apps_win::close_default_apps_if_open();
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 }
@@ -1146,7 +1155,7 @@ fn restart_as_admin() {
     }
 }
 
-fn load_ico_pair(bytes: &[u8]) -> (Option<HICON>, Option<HICON>) {
+pub(crate) fn load_ico_pair(bytes: &[u8]) -> (Option<HICON>, Option<HICON>) {
     if bytes.len() < 6 {
         return (None, None);
     }
@@ -1335,18 +1344,28 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
-            let mut ctrl = cell.borrow_mut();
-            let was_dragging = ctrl.state.scroll_dragging;
-            ctrl.state.scroll_dragging = false;
-            let active = ctrl.state.active_target;
-            ctrl.state.active_target = HitTarget::None;
-            if !was_dragging && active != HitTarget::None {
-                let (x, y) = ctrl.dip_from_lparam(lparam);
-                if ctrl.hit_test(x, y) == active {
-                    ctrl.handle_click(active, x, y);
+            let mut open_settings = false;
+            {
+                let mut ctrl = cell.borrow_mut();
+                let was_dragging = ctrl.state.scroll_dragging;
+                ctrl.state.scroll_dragging = false;
+                let active = ctrl.state.active_target;
+                ctrl.state.active_target = HitTarget::None;
+                if !was_dragging && active != HitTarget::None {
+                    let (x, y) = ctrl.dip_from_lparam(lparam);
+                    if ctrl.hit_test(x, y) == active {
+                        if active == HitTarget::BtnSettings {
+                            open_settings = true;
+                        } else {
+                            ctrl.handle_click(active, x, y);
+                        }
+                    }
                 }
+                ctrl.request_repaint();
             }
-            ctrl.request_repaint();
+            if open_settings {
+                default_apps_win::open_or_focus_default_apps(None, 0);
+            }
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -1421,6 +1440,7 @@ unsafe extern "system" fn wnd_proc(
                 token.cancel();
             }
             drop(ctrl);
+            default_apps_win::close_default_apps_if_open();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
