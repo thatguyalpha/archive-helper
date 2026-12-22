@@ -48,11 +48,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, CW_USEDEFAULT, ES_AUTOHSCROLL, GWLP_USERDATA, HICON,
     HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, LR_DEFAULTCOLOR,
-    MB_ICONERROR, MB_OK, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    MB_ICONERROR, MB_OK, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
 };
 use windows_core::{w, HSTRING, PCWSTR};
 
@@ -1586,7 +1586,11 @@ fn main() {
         RegisterClassExW(&wc);
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let ex_style = WS_EX_APPWINDOW;
+        let ex_style = if settings.always_on_top {
+            WS_EX_APPWINDOW | WS_EX_TOPMOST
+        } else {
+            WS_EX_APPWINDOW
+        };
         let sys_dpi = GetDpiForSystem();
         let scale = if sys_dpi > 0 { sys_dpi as f32 / 96.0 } else { 1.0 };
 
@@ -1652,11 +1656,8 @@ fn main() {
             SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
         }
 
-        if settings.always_on_top {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        }
-
         let renderer = Renderer::new(hwnd).expect("Failed to initialize Direct2D");
+        let start_always_on_top = settings.always_on_top;
         let mut state = UiState::new(settings, is_admin);
         state.checkboxes = renderer.compute_checkbox_layouts();
 
@@ -1687,6 +1688,17 @@ fn main() {
         // Reveal and synchronously paint the first frame with zero white flash
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
+        if start_always_on_top {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
 
         // Initialize OLE drag-and-drop and background updater AFTER the window is painted
         let _ = OleInitialize(None);
@@ -1716,14 +1728,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_VISIBLE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, GWL_EXSTYLE, GWL_STYLE, WS_EX_TOPMOST, WS_VISIBLE,
+    };
 
     fn has_visible_style(hwnd: HWND) -> bool {
         let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
         (style & WS_VISIBLE.0) != 0
     }
 
-    fn create_test_window(single_folder_zip: bool) -> (HWND, *mut RefCell<AppController>, mpsc::Sender<AppEvent>) {
+    fn create_test_window_with_aot(always_on_top: bool, single_folder_zip: bool) -> (HWND, *mut RefCell<AppController>, mpsc::Sender<AppEvent>) {
         unsafe {
             let hinstance = GetModuleHandleW(None).unwrap();
             let class_name = w!("ArchiveHelperTestWindowClass");
@@ -1740,8 +1754,13 @@ mod tests {
             };
             RegisterClassExW(&wc);
 
+            let ex_style = if always_on_top {
+                WS_EX_APPWINDOW | WS_EX_TOPMOST
+            } else {
+                WS_EX_APPWINDOW
+            };
             let hwnd = CreateWindowExW(
-                WS_EX_APPWINDOW,
+                ex_style,
                 class_name,
                 w!("Archive Helper Test"),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -1758,6 +1777,7 @@ mod tests {
 
             let renderer = Renderer::new(hwnd).expect("init renderer");
             let mut settings = AppSettings::default();
+            settings.always_on_top = always_on_top;
             settings.single_folder_zip = single_folder_zip;
             settings.delete_zip = false;
             let mut state = UiState::new(settings, false);
@@ -1786,6 +1806,23 @@ mod tests {
             let _ = ShowWindow(hwnd, SW_HIDE);
             (hwnd, controller, tx)
         }
+    }
+
+    fn create_test_window(single_folder_zip: bool) -> (HWND, *mut RefCell<AppController>, mpsc::Sender<AppEvent>) {
+        create_test_window_with_aot(false, single_folder_zip)
+    }
+
+    #[test]
+    fn test_always_on_top_ex_style_on_create() {
+        let (hwnd_on, _, _) = create_test_window_with_aot(true, false);
+        let ex_on = unsafe { GetWindowLongW(hwnd_on, GWL_EXSTYLE) } as u32;
+        assert_ne!(ex_on & WS_EX_TOPMOST.0, 0, "expected WS_EX_TOPMOST when always_on_top=true");
+        unsafe { let _ = DestroyWindow(hwnd_on); }
+
+        let (hwnd_off, _, _) = create_test_window_with_aot(false, false);
+        let ex_off = unsafe { GetWindowLongW(hwnd_off, GWL_EXSTYLE) } as u32;
+        assert_eq!(ex_off & WS_EX_TOPMOST.0, 0, "expected no WS_EX_TOPMOST when always_on_top=false");
+        unsafe { let _ = DestroyWindow(hwnd_off); }
     }
 
     #[test]
