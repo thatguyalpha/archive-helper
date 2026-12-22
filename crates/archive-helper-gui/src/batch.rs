@@ -109,7 +109,7 @@ pub fn validate_archive_name(name: &str) -> bool {
 }
 
 fn quick_scan_zip(path: &Path) -> (u64, usize) {
-    archive_helper_core::inspect_zip(path).unwrap_or((0, 0))
+    archive_helper_core::inspect_archive(path).unwrap_or((0, 0))
 }
 
 fn quick_scan_folder(path: &Path) -> (u64, usize) {
@@ -583,6 +583,7 @@ pub fn start_unzip_batch(
             destination_dir: dest_dir,
             keep_mtime,
             max_threads: Some(per_job_threads),
+            password: None,
         };
 
         let scanned = parallel_scan_items(&items, fast, quick_scan_zip);

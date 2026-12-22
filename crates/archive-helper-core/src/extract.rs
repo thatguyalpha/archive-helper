@@ -37,6 +37,9 @@ pub struct UnzipOptions {
     pub keep_mtime: bool,
     /// Number of worker threads for parallel extraction (None = auto-detect CPU cores).
     pub max_threads: Option<usize>,
+    /// Optional decryption password for encrypted `.zip`, `.7z`, and `.rar` archives.
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 impl Default for UnzipOptions {
@@ -47,6 +50,7 @@ impl Default for UnzipOptions {
             destination_dir: None,
             keep_mtime: true,
             max_threads: None,
+            password: None,
         }
     }
 }
@@ -304,7 +308,7 @@ fn is_safe_windows_segment(seg: &str) -> bool {
     true
 }
 
-fn is_safe_entry_path(rel_path: &Path, is_dir: bool) -> bool {
+pub(crate) fn is_safe_entry_path(rel_path: &Path, is_dir: bool) -> bool {
     if !is_dir && rel_path.as_os_str().is_empty() {
         return false;
     }
@@ -322,7 +326,7 @@ fn is_safe_entry_path(rel_path: &Path, is_dir: bool) -> bool {
     true
 }
 
-fn sanitize_folder_stem(raw: &str) -> String {
+pub(crate) fn sanitize_folder_stem(raw: &str) -> String {
     let trimmed = raw.trim_end_matches(['.', ' ']);
     if validate_archive_name(trimmed).is_ok() {
         trimmed.to_string()
@@ -346,7 +350,7 @@ fn is_meta_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     false
 }
 
-fn is_reparse_or_symlink(path: &Path) -> std::io::Result<bool> {
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(is_meta_reparse_or_symlink(&meta)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -354,7 +358,7 @@ fn is_reparse_or_symlink(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn ensure_safe_dir_tree(target_dir: &Path, leaf_dirs: &[&Path]) -> Result<(), ArchiveError> {
+pub(crate) fn ensure_safe_dir_tree(target_dir: &Path, leaf_dirs: &[&Path]) -> Result<(), ArchiveError> {
     let mut verified_dirs: HashSet<PathBuf> = HashSet::with_capacity(leaf_dirs.len() * 2 + 1);
     verified_dirs.insert(target_dir.to_path_buf());
 
@@ -403,7 +407,7 @@ fn ensure_safe_dir_tree(target_dir: &Path, leaf_dirs: &[&Path]) -> Result<(), Ar
 /// with `keep_top_dir = false`), it automatically appends `(1)`, `(2)`, etc.
 /// This prevents silent overwrites, avoids `ERROR_SHARING_VIOLATION` across worker threads,
 /// and guarantees zero file loss.
-fn create_collision_safe_file(base_path: &Path) -> std::io::Result<(File, PathBuf)> {
+pub(crate) fn create_collision_safe_file(base_path: &Path) -> std::io::Result<(File, PathBuf)> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
 
@@ -481,6 +485,7 @@ struct ExtractContext<'a> {
     metadata: &'a ZipArchiveMetadata,
     target_dir: &'a Path,
     keep_mtime: bool,
+    password: Option<&'a str>,
     cancellation: Option<&'a CancellationToken>,
     progress: &'a SharedProgress,
 }
@@ -572,7 +577,23 @@ fn extract_fallback_entry(
 ) -> Result<(), ArchiveError> {
     let entry = ctx.metadata.entry(desc.index)?;
     let (reader, staging_buf) = state.split_mut(ctx.archive_path)?;
-    let mut zip_file = entry.with_reader(reader, ZipReadOptions::new())?;
+    let read_opts = ZipReadOptions::new().password(ctx.password.map(str::as_bytes));
+    let mut zip_file = match entry.with_reader(reader, read_opts) {
+        Ok(zf) => zf,
+        Err(zip::result::ZipError::InvalidPassword) => {
+            return Err(if ctx.password.is_some() {
+                ArchiveError::WrongPassword
+            } else {
+                ArchiveError::PasswordRequired
+            });
+        }
+        Err(zip::result::ZipError::UnsupportedArchive(msg))
+            if msg == zip::result::ZipError::PASSWORD_REQUIRED =>
+        {
+            return Err(ArchiveError::PasswordRequired);
+        }
+        Err(e) => return Err(ArchiveError::Zip(e)),
+    };
 
     loop {
         check_cancelled(ctx.cancellation)?;
@@ -1061,6 +1082,19 @@ pub(crate) fn extract_archive_with_resources(
         token.check_cancelled()?;
     }
 
+    if let Some(fmt) = crate::multi_extract::detect_archive_format(&archive_path)
+        && !fmt.is_zip()
+    {
+        return crate::multi_extract::extract_non_zip_archive(
+            &archive_path,
+            fmt,
+            options,
+            cancellation,
+            progress_tx,
+            operation_id,
+        );
+    }
+
     let file = match open_resilient_read(&archive_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1145,6 +1179,11 @@ pub(crate) fn extract_archive_with_resources(
         });
     }
 
+    let has_password = options.password.as_ref().is_some_and(|p| !p.is_empty());
+    if !has_password && descriptors.iter().any(|d| !d.is_dir && d.is_encrypted) {
+        return Err(ArchiveError::PasswordRequired);
+    }
+
     let metadata: Arc<ZipArchiveMetadata> = zip.metadata();
     // Drop the scan handle before extraction / optional deletion.
     drop(zip);
@@ -1188,6 +1227,7 @@ pub(crate) fn extract_archive_with_resources(
             metadata: &metadata,
             target_dir: &target_dir,
             keep_mtime,
+            password: options.password.as_deref(),
             cancellation,
             progress: &progress,
         };

@@ -28,6 +28,12 @@ pub enum ArchiveError {
     #[error("Zip Slip vulnerability detected in archive entry: '{0}' attempts path traversal")]
     ZipSlipDetected(String),
 
+    #[error("Archive is password-protected")]
+    PasswordRequired,
+
+    #[error("Incorrect archive password")]
+    WrongPassword,
+
     #[error("Operation was cancelled by user")]
     Cancelled,
 

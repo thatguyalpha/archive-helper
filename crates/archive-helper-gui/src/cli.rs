@@ -348,6 +348,7 @@ fn run_unzip_round(
         destination_dir: Some(out_dir.to_path_buf()),
         keep_mtime,
         max_threads: Some(per_job_threads),
+        password: None,
     };
 
     let tasks: Vec<BatchTask> = archives
