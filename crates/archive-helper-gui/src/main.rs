@@ -80,6 +80,14 @@ const TIMER_ANIM: usize = 1;
 const TIMER_BADGE_HIDE: usize = 2;
 const TIMER_POPUP_CLOSE: usize = 3;
 
+enum PendingUiAction {
+    OpenEdit(String),
+    CloseEdit,
+    SetAlwaysOnTop(bool),
+    OpenSettings,
+    DestroyWindow,
+}
+
 struct AppController {
     hwnd: HWND,
     edit_hwnd: Option<HWND>,
@@ -352,19 +360,20 @@ impl AppController {
         }
     }
 
-    fn trigger_zip(&mut self, paths: Vec<String>) {
+    fn trigger_zip(&mut self, paths: Vec<String>) -> Option<PendingUiAction> {
         if self.state.is_operation_running || paths.is_empty() {
-            return;
+            return None;
         }
         if self.state.settings.single_folder_zip {
             let default_name = get_default_zip_name(&paths);
             self.state.single_zip_modal.pending_paths = paths;
             self.state.single_zip_modal.show_validation_error = false;
             self.state.single_zip_modal.visible = true;
-            self.open_edit_control(&default_name);
             self.request_repaint();
+            Some(PendingUiAction::OpenEdit(default_name))
         } else {
             self.execute_zip(paths, None);
+            None
         }
     }
 
@@ -593,8 +602,9 @@ impl AppController {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self) -> Vec<PendingUiAction> {
         let mut dirty = false;
+        let mut actions = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
             dirty = true;
             match ev {
@@ -811,7 +821,9 @@ impl AppController {
                         } else if pt_in_rect(&BTN_FOLDER_UNZIP_RECT, x, y) {
                             self.state.custom_unzip_dest = Some(paths[0].clone());
                         } else if pt_in_rect(&DROP_ZIP_RECT, x, y) {
-                            self.trigger_zip(paths);
+                            if let Some(action) = self.trigger_zip(paths) {
+                                actions.push(action);
+                            }
                         } else if pt_in_rect(&DROP_UNZIP_RECT, x, y) {
                             self.trigger_unzip(paths);
                         }
@@ -823,90 +835,7 @@ impl AppController {
             self.sync_anim_timer();
             self.request_repaint();
         }
-    }
-
-    fn ensure_edit_control(&mut self) -> HWND {
-        if let Some(h) = self.edit_hwnd {
-            return h;
-        }
-        unsafe {
-            let hinstance = GetModuleHandleW(None).unwrap();
-            let font_family = self.renderer.ui_font_family_name();
-            let dpi_scale = self.dpi_scale();
-            let edit_font = CreateFontW(
-                -(13.0 * dpi_scale).round() as i32,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                &font_family,
-            );
-            let edit_hwnd = CreateWindowExW(
-                Default::default(),
-                w!("EDIT"),
-                PCWSTR::null(),
-                WS_CHILD | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                0,
-                0,
-                100,
-                20,
-                Some(self.hwnd),
-                None,
-                Some(hinstance.into()),
-                None,
-            )
-            .expect("Failed to create modal input");
-            SendMessageW(edit_hwnd, WM_SETFONT, Some(WPARAM(edit_font.0 as usize)), Some(LPARAM(1)));
-            let _ = SetWindowSubclass(edit_hwnd, Some(edit_subclass_proc), 1, self.hwnd.0 as usize);
-            self.edit_font = Some(edit_font);
-            self.edit_hwnd = Some(edit_hwnd);
-            edit_hwnd
-        }
-    }
-
-    fn open_edit_control(&mut self, initial_text: &str) {
-        let edit_hwnd = self.ensure_edit_control();
-        let (_, input_rect, _, _) =
-            single_zip_modal_rects(self.state.single_zip_modal.show_validation_error);
-        let scale = self.dpi_scale();
-        let x = ((input_rect.left + 10.0) * scale).round() as i32;
-        let y = ((input_rect.top + 7.0) * scale).round() as i32;
-        let w = ((input_rect.right - input_rect.left - 20.0) * scale).round() as i32;
-        let h = ((input_rect.bottom - input_rect.top - 14.0) * scale).round() as i32;
-
-        let wide = HSTRING::from(initial_text);
-        unsafe {
-            let _ = SetWindowTextW(edit_hwnd, &wide);
-            let _ = SetWindowPos(
-                edit_hwnd,
-                None,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOZORDER,
-            );
-            let _ = ShowWindow(edit_hwnd, SW_SHOW);
-            let _ = SetFocus(Some(edit_hwnd));
-            SendMessageW(edit_hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-        }
-    }
-
-    fn close_edit_control(&mut self) {
-        if let Some(edit_hwnd) = self.edit_hwnd {
-            unsafe {
-                let _ = ShowWindow(edit_hwnd, SW_HIDE);
-                let _ = SetFocus(Some(self.hwnd));
-            }
-        }
+        actions
     }
 
     fn read_edit_text(&self) -> String {
@@ -924,31 +853,30 @@ impl AppController {
         }
     }
 
-    fn handle_modal_submit(&mut self) {
+    fn handle_modal_submit(&mut self) -> Option<PendingUiAction> {
         let name = self.read_edit_text().trim().to_string();
         if !validate_archive_name(&name) {
             self.state.single_zip_modal.show_validation_error = true;
             let text_now = self.read_edit_text();
-            self.open_edit_control(&text_now);
             self.request_repaint();
-            return;
+            return Some(PendingUiAction::OpenEdit(text_now));
         }
         self.state.single_zip_modal.visible = false;
         self.state.single_zip_modal.show_validation_error = false;
-        self.close_edit_control();
         let paths = std::mem::take(&mut self.state.single_zip_modal.pending_paths);
         self.execute_zip(paths, Some(name));
+        Some(PendingUiAction::CloseEdit)
     }
 
-    fn handle_modal_cancel(&mut self) {
+    fn handle_modal_cancel(&mut self) -> Option<PendingUiAction> {
         self.state.single_zip_modal.visible = false;
         self.state.single_zip_modal.show_validation_error = false;
         self.state.single_zip_modal.pending_paths.clear();
-        self.close_edit_control();
         self.request_repaint();
+        Some(PendingUiAction::CloseEdit)
     }
 
-    fn handle_click(&mut self, target: HitTarget, x: f32, y: f32) {
+    fn handle_click(&mut self, target: HitTarget, x: f32, y: f32) -> Option<PendingUiAction> {
         if self.state.popup_pinned
             && !matches!(
                 target,
@@ -1026,7 +954,7 @@ impl AppController {
                     let _ = x;
                 }
             }
-            HitTarget::BtnSettings => {}
+            HitTarget::BtnSettings => return Some(PendingUiAction::OpenSettings),
             HitTarget::BtnUnitMode => {
                 self.state.settings.use_binary_units = !self.state.settings.use_binary_units;
                 self.state.settings.save();
@@ -1048,19 +976,15 @@ impl AppController {
                 let next = !self.state.settings.always_on_top;
                 self.state.settings.always_on_top = next;
                 self.state.settings.save();
-                unsafe {
-                    let z = if next { HWND_TOPMOST } else { HWND_NOTOPMOST };
-                    let _ = SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-                }
+                self.sync_anim_timer();
+                self.request_repaint();
+                return Some(PendingUiAction::SetAlwaysOnTop(next));
             }
             HitTarget::BtnExit => {
                 if let Some(token) = &self.cancel_token {
                     token.cancel();
                 }
-                default_apps_win::close_default_apps_if_open();
-                unsafe {
-                    let _ = DestroyWindow(self.hwnd);
-                }
+                return Some(PendingUiAction::DestroyWindow);
             }
             HitTarget::BtnUpdate => {
                 if let Some(upd) = self.state.update_state.clone() {
@@ -1090,8 +1014,18 @@ impl AppController {
                     }
                 }
             }
-            HitTarget::ModalCancel => self.handle_modal_cancel(),
-            HitTarget::ModalSubmit => self.handle_modal_submit(),
+            HitTarget::ModalCancel => {
+                let action = self.handle_modal_cancel();
+                self.sync_anim_timer();
+                self.request_repaint();
+                return action;
+            }
+            HitTarget::ModalSubmit => {
+                let action = self.handle_modal_submit();
+                self.sync_anim_timer();
+                self.request_repaint();
+                return action;
+            }
             HitTarget::PortableCancel => {
                 self.state.portable_modal.visible = false;
             }
@@ -1109,6 +1043,112 @@ impl AppController {
         }
         self.sync_anim_timer();
         self.request_repaint();
+        None
+    }
+}
+
+unsafe fn open_edit_control(hwnd: HWND, cell: &RefCell<AppController>, initial_text: &str) {
+    let (existing_edit, font_family, scale, x, y, w, h) = {
+        let ctrl = cell.borrow();
+        let (_, input_rect, _, _) =
+            single_zip_modal_rects(ctrl.state.single_zip_modal.show_validation_error);
+        let scale = ctrl.dpi_scale();
+        let x = ((input_rect.left + 10.0) * scale).round() as i32;
+        let y = ((input_rect.top + 7.0) * scale).round() as i32;
+        let w = ((input_rect.right - input_rect.left - 20.0) * scale).round() as i32;
+        let h = ((input_rect.bottom - input_rect.top - 14.0) * scale).round() as i32;
+        (
+            ctrl.edit_hwnd,
+            ctrl.renderer.ui_font_family_name(),
+            scale,
+            x,
+            y,
+            w,
+            h,
+        )
+    };
+
+    let edit_hwnd = if let Some(h) = existing_edit {
+        h
+    } else {
+        let hinstance = GetModuleHandleW(None).unwrap();
+        let edit_font = CreateFontW(
+            -(13.0 * scale).round() as i32,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            &font_family,
+        );
+        let created = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            PCWSTR::null(),
+            WS_CHILD
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            100,
+            20,
+            Some(hwnd),
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("Failed to create modal input");
+        SendMessageW(
+            created,
+            WM_SETFONT,
+            Some(WPARAM(edit_font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        let _ = SetWindowSubclass(created, Some(edit_subclass_proc), 1, hwnd.0 as usize);
+        let mut ctrl = cell.borrow_mut();
+        ctrl.edit_font = Some(edit_font);
+        ctrl.edit_hwnd = Some(created);
+        created
+    };
+
+    let wide = HSTRING::from(initial_text);
+    let _ = SetWindowTextW(edit_hwnd, &wide);
+    let _ = SetWindowPos(edit_hwnd, None, x, y, w, h, SWP_NOZORDER);
+    let _ = ShowWindow(edit_hwnd, SW_SHOW);
+    let _ = SetFocus(Some(edit_hwnd));
+    SendMessageW(edit_hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+}
+
+unsafe fn close_edit_control(hwnd: HWND, cell: &RefCell<AppController>) {
+    let edit_hwnd = cell.borrow().edit_hwnd;
+    if let Some(edit_hwnd) = edit_hwnd {
+        let _ = ShowWindow(edit_hwnd, SW_HIDE);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+unsafe fn run_pending_action(hwnd: HWND, cell: &RefCell<AppController>, action: PendingUiAction) {
+    match action {
+        PendingUiAction::OpenEdit(text) => open_edit_control(hwnd, cell, &text),
+        PendingUiAction::CloseEdit => close_edit_control(hwnd, cell),
+        PendingUiAction::SetAlwaysOnTop(top) => {
+            let z = if top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        PendingUiAction::OpenSettings => {
+            default_apps_win::open_or_focus_default_apps(None, 0);
+        }
+        PendingUiAction::DestroyWindow => {
+            default_apps_win::close_default_apps_if_open();
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
 
@@ -1324,48 +1364,53 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            let mut ctrl = cell.borrow_mut();
-            let (x, y) = ctrl.dip_from_lparam(lparam);
-            let target = ctrl.hit_test(x, y);
-            ctrl.state.active_target = target;
-            if target == HitTarget::QueueScrollbar {
-                let pl = ctrl.state.compute_popup_layout();
-                if pt_in_rect(&pl.scroll_thumb_rect, x, y) {
-                    ctrl.state.scroll_drag_offset_y = y - pl.scroll_thumb_rect.top;
-                } else {
-                    let thumb_h = pl.scroll_thumb_rect.bottom - pl.scroll_thumb_rect.top;
-                    ctrl.state.scroll_drag_offset_y = thumb_h * 0.5;
-                    ctrl.handle_click(HitTarget::QueueScrollbar, x, y);
+            let should_capture = {
+                let mut ctrl = cell.borrow_mut();
+                let (x, y) = ctrl.dip_from_lparam(lparam);
+                let target = ctrl.hit_test(x, y);
+                ctrl.state.active_target = target;
+                if target == HitTarget::QueueScrollbar {
+                    let pl = ctrl.state.compute_popup_layout();
+                    if pt_in_rect(&pl.scroll_thumb_rect, x, y) {
+                        ctrl.state.scroll_drag_offset_y = y - pl.scroll_thumb_rect.top;
+                    } else {
+                        let thumb_h = pl.scroll_thumb_rect.bottom - pl.scroll_thumb_rect.top;
+                        ctrl.state.scroll_drag_offset_y = thumb_h * 0.5;
+                        let _ = ctrl.handle_click(HitTarget::QueueScrollbar, x, y);
+                    }
+                    ctrl.state.scroll_dragging = true;
                 }
-                ctrl.state.scroll_dragging = true;
+                ctrl.request_repaint();
+                true
+            };
+            if should_capture {
+                SetCapture(hwnd);
             }
-            SetCapture(hwnd);
-            ctrl.request_repaint();
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
-            let mut open_settings = false;
-            {
+            let pending = {
                 let mut ctrl = cell.borrow_mut();
                 let was_dragging = ctrl.state.scroll_dragging;
                 ctrl.state.scroll_dragging = false;
                 let active = ctrl.state.active_target;
                 ctrl.state.active_target = HitTarget::None;
-                if !was_dragging && active != HitTarget::None {
+                let action = if !was_dragging && active != HitTarget::None {
                     let (x, y) = ctrl.dip_from_lparam(lparam);
                     if ctrl.hit_test(x, y) == active {
-                        if active == HitTarget::BtnSettings {
-                            open_settings = true;
-                        } else {
-                            ctrl.handle_click(active, x, y);
-                        }
+                        ctrl.handle_click(active, x, y)
+                    } else {
+                        None
                     }
-                }
+                } else {
+                    None
+                };
                 ctrl.request_repaint();
-            }
-            if open_settings {
-                default_apps_win::open_or_focus_default_apps(None, 0);
+                action
+            };
+            if let Some(action) = pending {
+                run_pending_action(hwnd, cell, action);
             }
             return LRESULT(0);
         }
@@ -1384,14 +1429,24 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            let mut ctrl = cell.borrow_mut();
-            if wparam.0 == VK_ESCAPE.0 as usize {
-                if ctrl.state.single_zip_modal.visible {
-                    ctrl.handle_modal_cancel();
-                } else if ctrl.state.portable_modal.visible {
-                    ctrl.state.portable_modal.visible = false;
-                    ctrl.request_repaint();
+            let pending = {
+                let mut ctrl = cell.borrow_mut();
+                if wparam.0 == VK_ESCAPE.0 as usize {
+                    if ctrl.state.single_zip_modal.visible {
+                        ctrl.handle_modal_cancel()
+                    } else if ctrl.state.portable_modal.visible {
+                        ctrl.state.portable_modal.visible = false;
+                        ctrl.request_repaint();
+                        None
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(action) = pending {
+                run_pending_action(hwnd, cell, action);
             }
             return LRESULT(0);
         }
@@ -1424,15 +1479,24 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_APP_EVENT => {
-            cell.borrow_mut().drain_events();
+            let actions = cell.borrow_mut().drain_events();
+            for action in actions {
+                run_pending_action(hwnd, cell, action);
+            }
             return LRESULT(0);
         }
         WM_APP_MODAL_SUBMIT => {
-            cell.borrow_mut().handle_modal_submit();
+            let pending = cell.borrow_mut().handle_modal_submit();
+            if let Some(action) = pending {
+                run_pending_action(hwnd, cell, action);
+            }
             return LRESULT(0);
         }
         WM_APP_MODAL_CANCEL => {
-            cell.borrow_mut().handle_modal_cancel();
+            let pending = cell.borrow_mut().handle_modal_cancel();
+            if let Some(action) = pending {
+                run_pending_action(hwnd, cell, action);
+            }
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -1645,6 +1709,124 @@ fn main() {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_VISIBLE};
+
+    fn has_visible_style(hwnd: HWND) -> bool {
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        (style & WS_VISIBLE.0) != 0
+    }
+
+    fn create_test_window(single_folder_zip: bool) -> (HWND, *mut RefCell<AppController>, mpsc::Sender<AppEvent>) {
+        unsafe {
+            let hinstance = GetModuleHandleW(None).unwrap();
+            let class_name = w!("ArchiveHelperTestWindowClass");
+            let bg_brush = CreateSolidBrush(COLORREF(0x00161616));
+            let edit_bg_brush = CreateSolidBrush(COLORREF(0x00242424));
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: bg_brush,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class_name,
+                w!("Archive Helper Test"),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                0,
+                0,
+                670,
+                355,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("create test window");
+
+            let renderer = Renderer::new(hwnd).expect("init renderer");
+            let mut settings = AppSettings::default();
+            settings.single_folder_zip = single_folder_zip;
+            settings.delete_zip = false;
+            let mut state = UiState::new(settings, false);
+            state.checkboxes = renderer.compute_checkbox_layouts();
+
+            let (tx, rx) = mpsc::channel();
+            let sink = make_event_sink(tx.clone(), hwnd.0 as isize, WM_APP_EVENT);
+            let controller = Box::into_raw(Box::new(RefCell::new(AppController {
+                hwnd,
+                edit_hwnd: None,
+                edit_bg_brush,
+                edit_font: None,
+                bg_brush,
+                renderer,
+                state,
+                event_rx: rx,
+                sink,
+                updater: None,
+                cancel_token: None,
+                tracking_mouse: false,
+                anim_timer_active: false,
+                icon_small: None,
+                icon_big: None,
+            })));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, controller as isize);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            (hwnd, controller, tx)
+        }
+    }
+
+    #[test]
+    fn test_drag_drop_single_zip_modal_no_refcell_panic() {
+        let (hwnd, ptr, tx) = create_test_window(true);
+        let test_dir = std::path::Path::new(r"D:\!ARCHIVEHELPERTESTING");
+        let paths: Vec<String> = if test_dir.exists() {
+            std::fs::read_dir(test_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path().to_string_lossy().to_string()))
+                .collect()
+        } else {
+            vec![r"C:\Temp\folder_a".to_string(), r"C:\Temp\folder_b".to_string()]
+        };
+        assert!(paths.len() >= 2);
+
+        tx.send(AppEvent::DragDrop {
+            paths,
+            x: 150.0,
+            y: 130.0,
+        })
+        .unwrap();
+
+        unsafe {
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            let edit_hwnd = (*ptr).borrow().edit_hwnd.expect("edit control should be created");
+            assert!(has_visible_style(edit_hwnd), "edit control should be visible");
+            assert!((*ptr).borrow().state.single_zip_modal.visible);
+
+            let bad = HSTRING::from("bad/name");
+            let _ = SetWindowTextW(edit_hwnd, &bad);
+            SendMessageW(hwnd, WM_APP_MODAL_SUBMIT, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert!((*ptr).borrow().state.single_zip_modal.show_validation_error);
+            assert!(has_visible_style(edit_hwnd));
+
+            SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), Some(LPARAM(0)));
+            assert!(!(*ptr).borrow().state.single_zip_modal.visible);
+            assert!(!has_visible_style(edit_hwnd));
+
+            let _ = DestroyWindow(hwnd);
         }
     }
 }
