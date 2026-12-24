@@ -30,6 +30,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 # Queue releases rather than cancelling an in-flight one.
 concurrency:
@@ -162,6 +163,11 @@ jobs:
           $cargo = ([regex]'(?m)^version = "[^"]+"').Replace($cargo, "version = `"$version`"", 1)
           [System.IO.File]::WriteAllText($cargoPath, $cargo)
 
+          $nsiPath = (Resolve-Path 'crates/archive-helper-gui/installer.nsi').Path
+          $nsi = [System.IO.File]::ReadAllText($nsiPath)
+          $nsi = ([regex]'(?m)^(\s*!define VERSION )"[^"]+"').Replace($nsi, "`$1`"$version`"", 1)
+          [System.IO.File]::WriteAllText($nsiPath, $nsi)
+
       - name: Build NSIS installer and release executable
         if: steps.decide.outputs.release == 'true'
         shell: pwsh
@@ -185,6 +191,41 @@ jobs:
 
           & $makensisPath "/DVERSION=$version" "/DSRC_EXE=..\..\target\release\ArchiveHelper.exe" "/DOUT_FILE=$outExe" "/DICON_PATH=icons\icon.ico" 'crates/archive-helper-gui/installer.nsi'
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+
+      - name: Open version bump PR
+        if: steps.decide.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $base = '${{ github.ref_name }}'
+          $branch = "chore/release-bump-v$version"
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add crates/archive-helper-gui/Cargo.toml crates/archive-helper-gui/installer.nsi Cargo.lock
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Versions already up to date; skipping bump PR."
+            exit 0
+          }
+
+          git checkout -B $branch
+          git commit -m "chore(release): bump version to v$version"
+          git push --force origin $branch
+
+          $existing = gh pr list --head $branch --base $base --state open --json number --jq '.[0].number'
+          if ($existing) {
+            Write-Host "Updated existing bump PR #$existing."
+          } else {
+            gh pr create `
+              --base $base `
+              --head $branch `
+              --title "chore(release): bump version to v$version" `
+              --body "Automated version bump for release v$version.`n`nUpdates ``crates/archive-helper-gui/Cargo.toml``, ``crates/archive-helper-gui/installer.nsi``, and ``Cargo.lock`` to match the released tag."
+          }
 
       - name: Create GitHub Release and attach artifacts
         if: steps.decide.outputs.release == 'true'

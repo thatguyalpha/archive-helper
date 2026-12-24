@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.4.1"
+  !define VERSION "0.5.0"
 !endif
 !ifndef SRC_EXE
   !define SRC_EXE "..\..\target\release\ArchiveHelper.exe"
