@@ -4,6 +4,7 @@ use archive_helper_core::fs::validate_archive_name as core_validate_archive_name
 use archive_helper_core::progress::{CancellationToken, OperationStage, ProgressUpdate};
 use archive_helper_core::scanner::{compute_selection_root, PreScanResult};
 use archive_helper_core::zip::ZipOptions;
+use archive_helper_core::ArchiveError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,10 +62,17 @@ pub struct CompletedPayload {
 }
 
 #[derive(Debug, Clone)]
+pub struct PasswordNeededPayload {
+    pub paths: Vec<String>,
+    pub wrong_password: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum AppEvent {
     OpInit(BatchInitPayload),
     OpProgress(ProgressPayload),
     ItemCompleted(ItemCompletedPayload),
+    PasswordNeeded(PasswordNeededPayload),
     OpCompleted(CompletedPayload),
     UpdateState(UpdateStatePayload),
     FolderPicked { is_zip: bool, path: Option<String> },
@@ -561,6 +569,8 @@ pub fn start_unzip_batch(
     fast: bool,
     keep_top_dir: bool,
     keep_mtime: bool,
+    password: Option<String>,
+    save_password_on_success: bool,
 ) {
     if items.is_empty() {
         return;
@@ -577,13 +587,15 @@ pub fn start_unzip_batch(
         let (batch_workers, per_job_threads) =
             compute_concurrency_budget_for_op(fast, items.len(), true, sample_path);
 
+        let is_manual_pw = password.is_some();
+        let manual_pw = password.clone();
         let options = UnzipOptions {
             delete_original,
             keep_top_dir,
             destination_dir: dest_dir,
             keep_mtime,
             max_threads: Some(per_job_threads),
-            password: None,
+            password,
         };
 
         let scanned = parallel_scan_items(&items, fast, quick_scan_zip);
@@ -623,6 +635,12 @@ pub fn start_unzip_batch(
             items: init_items,
         }));
 
+        let id_to_path: HashMap<String, String> = items
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (format!("item_{}", i), p.clone()))
+            .collect();
+
         let tasks: Vec<BatchTask> = items
             .into_iter()
             .enumerate()
@@ -661,6 +679,7 @@ pub fn start_unzip_batch(
         let mut total_files = 0usize;
         let mut items_succeeded = 0usize;
         let mut first_error = None;
+        let mut pw_failed: Vec<(String, String)> = Vec::new();
 
         while let Ok((id, result)) = result_rx.recv() {
             match result {
@@ -675,6 +694,21 @@ pub fn start_unzip_batch(
                         bytes: res.bytes_extracted,
                         files: res.files_extracted,
                     }));
+                }
+                BatchTaskResult::Unzip(Err(
+                    ArchiveError::PasswordRequired | ArchiveError::WrongPassword,
+                )) => {
+                    if let Some(p) = id_to_path.get(&id).cloned() {
+                        pw_failed.push((id, p));
+                    } else {
+                        completed_count.fetch_add(1, Ordering::Relaxed);
+                        sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                            id,
+                            success: false,
+                            bytes: 0,
+                            files: 0,
+                        }));
+                    }
                 }
                 BatchTaskResult::Unzip(Err(e)) => {
                     if first_error.is_none() {
@@ -693,6 +727,127 @@ pub fn start_unzip_batch(
         }
 
         let _ = progress_thread.join();
+
+        let mut still_locked_paths: Vec<String> = Vec::new();
+        if !cancel_token.is_cancelled() && !pw_failed.is_empty() {
+            if is_manual_pw {
+                still_locked_paths.extend(pw_failed.into_iter().map(|(_, p)| p));
+            } else {
+                let saved = crate::passwords::load();
+                let mut last_working: Option<String> = None;
+                for (id, path_str) in pw_failed {
+                    if cancel_token.is_cancelled() {
+                        break;
+                    }
+                    let mut candidates: Vec<String> = Vec::with_capacity(saved.len() + 1);
+                    if let Some(ref w) = last_working {
+                        candidates.push(w.clone());
+                    }
+                    for s in &saved {
+                        if last_working.as_deref() != Some(s.as_str()) {
+                            candidates.push(s.clone());
+                        }
+                    }
+
+                    let mut outcome = Err(ArchiveError::PasswordRequired);
+                    for cand in candidates {
+                        if cancel_token.is_cancelled() {
+                            outcome = Err(ArchiveError::Cancelled);
+                            break;
+                        }
+                        let mut attempt_opts = options.clone();
+                        attempt_opts.password = Some(cand.clone());
+                        let coord = BatchCoordinator::new(1);
+                        let task = BatchTask::Unzip {
+                            id: id.clone(),
+                            archive_path: PathBuf::from(&path_str),
+                            options: attempt_opts,
+                        };
+                        let (prx, rrx) = coord.execute_batch(vec![task], Some((*cancel_token).clone()));
+                        let cc = completed_count.clone();
+                        let sp = sink.clone();
+                        let fwd = std::thread::spawn(move || {
+                            run_progress_forwarder(
+                                |timeout| match timeout {
+                                    Some(d) => match prx.recv_timeout(d) {
+                                        Ok(u) => Ok(u),
+                                        Err(e) if e.is_timeout() => Err(ProgressPollError::Timeout),
+                                        Err(_) => Err(ProgressPollError::Disconnected),
+                                    },
+                                    None => prx.recv().map_err(|_| ProgressPollError::Disconnected),
+                                },
+                                &cc,
+                                |payload| sp(AppEvent::OpProgress(payload)),
+                            );
+                        });
+                        let res = match rrx.recv() {
+                            Ok((_, BatchTaskResult::Unzip(r))) => r,
+                            _ => Err(ArchiveError::Cancelled),
+                        };
+                        let _ = fwd.join();
+                        match res {
+                            Ok(ok) => {
+                                crate::passwords::promote_if_present(&cand);
+                                last_working = Some(cand);
+                                outcome = Ok(ok);
+                                break;
+                            }
+                            Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword) => {
+                                continue;
+                            }
+                            Err(e) => {
+                                outcome = Err(e);
+                                break;
+                            }
+                        }
+                    }
+
+                    match outcome {
+                        Ok(res) => {
+                            total_bytes += res.bytes_extracted;
+                            total_files += res.files_extracted;
+                            items_succeeded += 1;
+                            completed_count.fetch_add(1, Ordering::Relaxed);
+                            sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                                id,
+                                success: true,
+                                bytes: res.bytes_extracted,
+                                files: res.files_extracted,
+                            }));
+                        }
+                        Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword) => {
+                            still_locked_paths.push(path_str);
+                        }
+                        Err(e) => {
+                            if first_error.is_none() {
+                                first_error = Some(e.to_string());
+                            }
+                            completed_count.fetch_add(1, Ordering::Relaxed);
+                            sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                                id,
+                                success: false,
+                                bytes: 0,
+                                files: 0,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        if save_password_on_success && items_succeeded > 0 {
+            if let Some(ref pw) = manual_pw {
+                crate::passwords::save_password(pw);
+            }
+        }
+
+        if !cancel_token.is_cancelled() && !still_locked_paths.is_empty() {
+            sink(AppEvent::PasswordNeeded(PasswordNeededPayload {
+                paths: still_locked_paths,
+                wrong_password: is_manual_pw && items_succeeded == 0,
+            }));
+            return;
+        }
 
         let cancelled = cancel_token.is_cancelled();
         let incomplete = items_succeeded < total_items;

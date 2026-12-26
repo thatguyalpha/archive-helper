@@ -29,11 +29,11 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::svg_path::build_svg_path_geometry;
 use crate::ui_types::{
-    format_bytes, portable_modal_rects, rect, rgb, rgba, single_zip_modal_rects, CheckboxId,
-    CheckboxLayout, DragHighlight, HitTarget, UiState, BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT,
-    BTN_EXIT_RECT, BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_SETTINGS_RECT,
-    BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT, DROP_UNZIP_RECT, DROP_ZIP_RECT, WINDOW_HEIGHT,
-    WINDOW_WIDTH,
+    format_bytes, password_modal_rects, portable_modal_rects, rect, rgb, rgba,
+    single_zip_modal_rects, CheckboxId, CheckboxLayout, DragHighlight, HitTarget, UiState,
+    BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT, BTN_EXIT_RECT, BTN_FOLDER_UNZIP_RECT,
+    BTN_FOLDER_ZIP_RECT, BTN_SETTINGS_RECT, BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT, DROP_UNZIP_RECT,
+    DROP_ZIP_RECT, WINDOW_HEIGHT, WINDOW_WIDTH,
 };
 use crate::updater::UpdateStatus;
 
@@ -442,6 +442,17 @@ impl Renderer {
         out
     }
 
+    pub fn compute_password_save_rects(&self) -> (D2D_RECT_F, D2D_RECT_F) {
+        let (box_rect, _, cancel_rect, submit_rect) = password_modal_rects();
+        let x = box_rect.left + 16.0;
+        let cy = (submit_rect.top + submit_rect.bottom) * 0.5;
+        let tw = self.measure_text_width(&self.fmt_checkbox, "save pass");
+        let max_right = (cancel_rect.left - 8.0).max(x + 20.0);
+        let full_rect = rect(x, cy - 8.0, (x + 15.0 + 5.0 + tw).min(max_right), cy + 8.0);
+        let box_r = rect(x, cy - 7.5, x + 15.0, cy + 7.5);
+        (full_rect, box_r)
+    }
+
     pub fn measure_text_width(&self, fmt: &IDWriteTextFormat, text: &str) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
@@ -483,6 +494,8 @@ impl Renderer {
                 self.draw_single_zip_modal(&rt, &brush, state);
             } else if state.portable_modal.visible {
                 self.draw_portable_modal(&rt, &brush, state);
+            } else if state.password_modal.visible {
+                self.draw_password_modal(&rt, &brush, state);
             }
 
             let hr = rt.EndDraw(None, None);
@@ -1435,6 +1448,108 @@ impl Renderer {
         };
         draw_rounded_box(rt, brush, submit_rect, 4.0, submit_bg, rgb(0x007ACC), 1.0);
         draw_text_rect(rt, brush, &self.fmt_modal_btn, "Create zip", submit_rect, rgb(0xFFFFFF));
+    }
+
+    unsafe fn draw_password_modal(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &UiState,
+    ) {
+        brush.SetColor(&rgba(0x000000, 0.68));
+        rt.FillRectangle(&rect(0.0, 0.0, WINDOW_WIDTH, WINDOW_HEIGHT), brush);
+
+        let (box_rect, input_rect, cancel_rect, submit_rect) = password_modal_rects();
+        draw_rounded_box(rt, brush, box_rect, 8.0, rgb(0x1a1a1a), rgb(0x3c3c3c), 1.5);
+
+        let title = if state.password_modal.wrong_password {
+            "Incorrect password — try again"
+        } else {
+            "Password required"
+        };
+        let title_col = if state.password_modal.wrong_password {
+            rgb(0xFF6B6B)
+        } else {
+            rgb(0xEEEEEE)
+        };
+        draw_text_rect(
+            rt,
+            brush,
+            &self.fmt_modal_label,
+            title,
+            rect(box_rect.left + 16.0, box_rect.top + 12.0, box_rect.right - 16.0, box_rect.top + 36.0),
+            title_col,
+        );
+        draw_text_rect(
+            rt,
+            brush,
+            &self.fmt_queue_name,
+            &state.password_modal.subtitle,
+            rect(box_rect.left + 16.0, box_rect.top + 34.0, box_rect.right - 16.0, box_rect.top + 52.0),
+            rgb(0x8E8E8E),
+        );
+
+        let input_border = if state.password_modal.wrong_password {
+            rgb(0xFF6B6B)
+        } else {
+            rgb(0x007ACC)
+        };
+        draw_rounded_box(rt, brush, input_rect, 4.0, rgb(0x242424), input_border, 1.2);
+
+        let save_hov = state.hover_target == HitTarget::PasswordSavePass;
+        let (s_fill, s_border) = match (state.password_modal.save_checked, save_hov) {
+            (true, true) => (rgb(0x1A8AD4), rgb(0x1A8AD4)),
+            (true, false) => (rgb(0x007ACC), rgb(0x007ACC)),
+            (false, true) => (rgb(0x2E2E2E), rgb(0x007ACC)),
+            (false, false) => (rgb(0x242424), rgb(0x4A4A4A)),
+        };
+        draw_rounded_box(rt, brush, state.password_modal.save_box_rect, 3.0, s_fill, s_border, 1.4);
+        if state.password_modal.save_checked {
+            self.draw_svg_stroke(
+                rt,
+                brush,
+                &self.geom_checkbox_check,
+                (0.0, 0.0, 16.0, 16.0),
+                centered_box(state.password_modal.save_box_rect, 12.0, 12.0, 0.0, 0.0),
+                rgb(0xFFFFFF),
+                2.0,
+                &self.round_stroke,
+            );
+        }
+        draw_text_rect(
+            rt,
+            brush,
+            &self.fmt_checkbox,
+            "save pass",
+            rect(
+                state.password_modal.save_box_rect.right + 5.0,
+                state.password_modal.save_full_rect.top,
+                state.password_modal.save_full_rect.right + 4.0,
+                state.password_modal.save_full_rect.bottom,
+            ),
+            rgb(0xCCCCCC),
+        );
+
+        let cancel_bg = if state.hover_target == HitTarget::PasswordCancel {
+            rgb(0x333333)
+        } else {
+            rgb(0x262626)
+        };
+        let cancel_fg = if state.hover_target == HitTarget::PasswordCancel {
+            rgb(0xFFFFFF)
+        } else {
+            rgb(0xCCCCCC)
+        };
+        draw_rounded_box(rt, brush, cancel_rect, 5.0, cancel_bg, rgb(0x444444), 1.0);
+        draw_text_rect(rt, brush, &self.fmt_modal_btn, "Cancel", cancel_rect, cancel_fg);
+
+        let submit_bg = if state.hover_target == HitTarget::PasswordSubmit {
+            rgb(0x1A8AD4)
+        } else {
+            rgb(0x007ACC)
+        };
+        draw_rounded_box(rt, brush, submit_rect, 5.0, submit_bg, rgb(0x007ACC), 1.0);
+        draw_text_rect(rt, brush, &self.fmt_modal_btn, "Unlock & unzip", submit_rect, rgb(0xFFFFFF));
     }
 
     unsafe fn draw_portable_modal(
