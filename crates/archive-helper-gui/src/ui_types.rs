@@ -38,6 +38,9 @@ pub enum HitTarget {
     ModalSubmit,
     PortableCancel,
     PortableConfirm,
+    PasswordSavePass,
+    PasswordCancel,
+    PasswordSubmit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +114,17 @@ pub struct PortableModalState {
     pub title: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PasswordModalState {
+    pub visible: bool,
+    pub pending_paths: Vec<String>,
+    pub subtitle: String,
+    pub wrong_password: bool,
+    pub save_checked: bool,
+    pub save_full_rect: D2D_RECT_F,
+    pub save_box_rect: D2D_RECT_F,
+}
+
 pub struct UiState {
     pub settings: AppSettings,
     pub is_admin: bool,
@@ -160,6 +174,7 @@ pub struct UiState {
     pub update_state: Option<UpdateStatePayload>,
     pub single_zip_modal: SingleZipModalState,
     pub portable_modal: PortableModalState,
+    pub password_modal: PasswordModalState,
 
     pub checkboxes: Vec<CheckboxLayout>,
     pub last_tick: Instant,
@@ -217,6 +232,7 @@ impl UiState {
                 visible: false,
                 title: "Update portable?".to_string(),
             },
+            password_modal: PasswordModalState::default(),
             checkboxes: Vec::new(),
             last_tick: Instant::now(),
         }
@@ -396,6 +412,28 @@ pub fn portable_modal_rects() -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
     let confirm_rect = rect(left + w - 16.0 - 68.0, top + h - 16.0 - 27.0, left + w - 16.0, top + h - 16.0);
     let cancel_rect = rect(confirm_rect.left - 8.0 - 66.0, confirm_rect.top, confirm_rect.left - 8.0, confirm_rect.bottom);
     (box_rect, cancel_rect, confirm_rect)
+}
+
+pub fn password_modal_rects() -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    let w = 340.0;
+    let h = 152.0;
+    let left = (WINDOW_WIDTH - w) * 0.5;
+    let top = (WINDOW_HEIGHT - h) * 0.5;
+    let box_rect = rect(left, top, left + w, top + h);
+    let input_rect = rect(left + 16.0, top + 56.0, left + w - 16.0, top + 86.0);
+    let submit_rect = rect(
+        left + w - 16.0 - 110.0,
+        top + h - 16.0 - 28.0,
+        left + w - 16.0,
+        top + h - 16.0,
+    );
+    let cancel_rect = rect(
+        submit_rect.left - 8.0 - 68.0,
+        submit_rect.top,
+        submit_rect.left - 8.0,
+        submit_rect.bottom,
+    );
+    (box_rect, input_rect, cancel_rect, submit_rect)
 }
 
 pub fn format_bytes(bytes: u64, use_binary: bool) -> String {

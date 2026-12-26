@@ -48,14 +48,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, CW_USEDEFAULT, ES_AUTOHSCROLL, GWLP_USERDATA, HICON,
-    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, LR_DEFAULTCOLOR,
-    MB_ICONERROR, MB_OK, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    ShowWindow, TranslateMessage, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA,
+    HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
 };
 use windows_core::{w, HSTRING, PCWSTR};
 
@@ -68,11 +68,11 @@ use render::Renderer;
 use settings::AppSettings;
 use taskbar::{TaskbarProgress, TaskbarState, PROGRESS_TOTAL};
 use ui_types::{
-    format_bytes, portable_modal_rects, pt_in_rect, single_zip_modal_rects, DragHighlight,
-    HitTarget, QueueItemState, UiState, BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT, BTN_EXIT_RECT,
-    BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_SETTINGS_RECT, BTN_UNIT_MODE_RECT,
-    BTN_UPDATE_RECT,
-    DROP_UNZIP_RECT, DROP_ZIP_RECT, GLOBAL_PROGRESS_RECT, WINDOW_HEIGHT, WINDOW_WIDTH,
+    format_bytes, password_modal_rects, portable_modal_rects, pt_in_rect, single_zip_modal_rects,
+    DragHighlight, HitTarget, QueueItemState, UiState, BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT,
+    BTN_EXIT_RECT, BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_SETTINGS_RECT,
+    BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT, DROP_UNZIP_RECT, DROP_ZIP_RECT, GLOBAL_PROGRESS_RECT,
+    WINDOW_HEIGHT, WINDOW_WIDTH,
 };
 use updater::{InstallMode, UpdateStatus, UpdaterManager};
 
@@ -80,6 +80,8 @@ const ICON_ICO: &[u8] = include_bytes!("../icons/icon.ico");
 const WM_APP_EVENT: u32 = WM_APP + 1;
 const WM_APP_MODAL_SUBMIT: u32 = WM_APP + 2;
 const WM_APP_MODAL_CANCEL: u32 = WM_APP + 3;
+const WM_APP_PW_SUBMIT: u32 = WM_APP + 4;
+const WM_APP_PW_CANCEL: u32 = WM_APP + 5;
 const TIMER_ANIM: usize = 1;
 const TIMER_BADGE_HIDE: usize = 2;
 const TIMER_POPUP_CLOSE: usize = 3;
@@ -87,6 +89,9 @@ const TIMER_POPUP_CLOSE: usize = 3;
 enum PendingUiAction {
     OpenEdit(String),
     CloseEdit,
+    OpenPwEdit,
+    ClosePwEdit,
+    FocusPwEdit,
     SetAlwaysOnTop(bool),
     OpenSettings,
     DestroyWindow,
@@ -95,8 +100,10 @@ enum PendingUiAction {
 struct AppController {
     hwnd: HWND,
     edit_hwnd: Option<HWND>,
+    pw_edit_hwnd: Option<HWND>,
     edit_bg_brush: HBRUSH,
     edit_font: Option<HFONT>,
+    pw_edit_font: Option<HFONT>,
     bg_brush: HBRUSH,
     renderer: Renderer,
     state: UiState,
@@ -236,6 +243,20 @@ impl AppController {
             return HitTarget::None;
         }
 
+        if self.state.password_modal.visible {
+            let (_, _, cancel_rect, submit_rect) = password_modal_rects();
+            if pt_in_rect(&self.state.password_modal.save_full_rect, x, y) {
+                return HitTarget::PasswordSavePass;
+            }
+            if pt_in_rect(&cancel_rect, x, y) {
+                return HitTarget::PasswordCancel;
+            }
+            if pt_in_rect(&submit_rect, x, y) {
+                return HitTarget::PasswordSubmit;
+            }
+            return HitTarget::None;
+        }
+
         if self.state.popup_open || self.state.popup_alpha > 0.05 {
             let pl = self.state.compute_popup_layout();
             if pt_in_rect(&pl.popup_rect, x, y) {
@@ -367,7 +388,7 @@ impl AppController {
     }
 
     fn trigger_zip(&mut self, paths: Vec<String>) -> Option<PendingUiAction> {
-        if self.state.is_operation_running || paths.is_empty() {
+        if self.state.is_operation_running || self.state.password_modal.visible || paths.is_empty() {
             return None;
         }
         if self.state.settings.single_folder_zip {
@@ -448,7 +469,19 @@ impl AppController {
     }
 
     fn trigger_unzip(&mut self, paths: Vec<String>) {
-        if self.state.is_operation_running || paths.is_empty() {
+        if self.state.is_operation_running || self.state.password_modal.visible || paths.is_empty() {
+            return;
+        }
+        self.execute_unzip(paths, None, false);
+    }
+
+    fn execute_unzip(
+        &mut self,
+        paths: Vec<String>,
+        password: Option<String>,
+        save_password_on_success: bool,
+    ) {
+        if paths.is_empty() {
             return;
         }
         self.state.is_operation_running = true;
@@ -492,6 +525,8 @@ impl AppController {
             self.state.settings.fast_unzip,
             self.state.settings.keep_top_dir,
             self.state.settings.keep_mtime_unzip,
+            password,
+            save_password_on_success,
         );
         self.sync_anim_timer();
         self.request_repaint();
@@ -756,6 +791,34 @@ impl AppController {
                     }
                     self.update_global_progress_targets();
                 }
+                AppEvent::PasswordNeeded(p) => {
+                    self.state.is_operation_running = false;
+                    let subtitle = match p.paths.as_slice() {
+                        [] => "Archive".to_string(),
+                        [single] => std::path::Path::new(single)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
+                        [first, rest @ ..] => {
+                            let name = std::path::Path::new(first)
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy();
+                            format!("{name} (+{} more)", rest.len())
+                        }
+                    };
+                    self.state.password_modal.visible = true;
+                    self.state.password_modal.pending_paths = p.paths;
+                    self.state.password_modal.subtitle = subtitle;
+                    self.state.password_modal.wrong_password = p.wrong_password;
+                    let paused_val = match self.compute_running_taskbar_state() {
+                        TaskbarState::Normal(v) if v > 0 => v,
+                        _ => PROGRESS_TOTAL,
+                    };
+                    self.taskbar.set_state(TaskbarState::Paused(paused_val));
+                    actions.push(PendingUiAction::OpenPwEdit);
+                }
                 AppEvent::OpCompleted(res) => {
                     self.state.is_operation_running = false;
                     let is_binary = self.state.settings.use_binary_units;
@@ -870,8 +933,8 @@ impl AppController {
         actions
     }
 
-    fn read_edit_text(&self) -> String {
-        let Some(edit_hwnd) = self.edit_hwnd else {
+    fn read_edit_hwnd(edit_opt: Option<HWND>) -> String {
+        let Some(edit_hwnd) = edit_opt else {
             return String::new();
         };
         unsafe {
@@ -883,6 +946,43 @@ impl AppController {
             let copied = GetWindowTextW(edit_hwnd, &mut buf);
             String::from_utf16_lossy(&buf[..copied as usize])
         }
+    }
+
+    fn read_edit_text(&self) -> String {
+        Self::read_edit_hwnd(self.edit_hwnd)
+    }
+
+    fn read_pw_text(&self) -> String {
+        Self::read_edit_hwnd(self.pw_edit_hwnd)
+    }
+
+    fn handle_pw_submit(&mut self) -> Option<PendingUiAction> {
+        let pw = self.read_pw_text();
+        if pw.is_empty() {
+            self.state.password_modal.wrong_password = true;
+            self.request_repaint();
+            return Some(PendingUiAction::FocusPwEdit);
+        }
+        self.state.password_modal.visible = false;
+        let save = self.state.password_modal.save_checked;
+        let paths = std::mem::take(&mut self.state.password_modal.pending_paths);
+        self.execute_unzip(paths, Some(pw), save);
+        Some(PendingUiAction::ClosePwEdit)
+    }
+
+    fn handle_pw_cancel(&mut self) -> Option<PendingUiAction> {
+        self.state.password_modal.visible = false;
+        self.state.password_modal.wrong_password = false;
+        self.state.password_modal.save_checked = false;
+        self.state.password_modal.pending_paths.clear();
+        self.state.counter_text.clear();
+        self.state.summary_bytes_text.clear();
+        self.state.summary_files_text.clear();
+        self.state.show_summary = false;
+        self.taskbar.clear();
+        self.sync_anim_timer();
+        self.request_repaint();
+        Some(PendingUiAction::ClosePwEdit)
     }
 
     fn handle_modal_submit(&mut self) -> Option<PendingUiAction> {
@@ -1071,6 +1171,13 @@ impl AppController {
                     });
                 }
             }
+            HitTarget::PasswordSavePass => {
+                self.state.password_modal.save_checked = !self.state.password_modal.save_checked;
+                self.request_repaint();
+                return Some(PendingUiAction::FocusPwEdit);
+            }
+            HitTarget::PasswordCancel => return self.handle_pw_cancel(),
+            HitTarget::PasswordSubmit => return self.handle_pw_submit(),
             _ => {}
         }
         self.sync_anim_timer();
@@ -1166,6 +1273,88 @@ unsafe fn close_edit_control(hwnd: HWND, cell: &RefCell<AppController>) {
     }
 }
 
+unsafe fn open_pw_edit_control(hwnd: HWND, cell: &RefCell<AppController>) {
+    let (existing_edit, font_family, scale) = {
+        let ctrl = cell.borrow();
+        (
+            ctrl.pw_edit_hwnd,
+            ctrl.renderer.ui_font_family_name(),
+            ctrl.dpi_scale(),
+        )
+    };
+    let edit_hwnd = if let Some(h) = existing_edit {
+        h
+    } else {
+        let hinstance = GetModuleHandleW(None).unwrap();
+        let edit_font = CreateFontW(
+            -(13.0 * scale).round() as i32,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            &font_family,
+        );
+        let created = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            PCWSTR::null(),
+            WS_CHILD | WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | ES_PASSWORD) as u32),
+            0,
+            0,
+            100,
+            20,
+            Some(hwnd),
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("Failed to create password input");
+        SendMessageW(
+            created,
+            WM_SETFONT,
+            Some(WPARAM(edit_font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        let _ = SetWindowSubclass(created, Some(pw_edit_subclass_proc), 2, hwnd.0 as usize);
+        let mut ctrl = cell.borrow_mut();
+        ctrl.pw_edit_font = Some(edit_font);
+        ctrl.pw_edit_hwnd = Some(created);
+        created
+    };
+    let (_, input_rect, _, _) = password_modal_rects();
+    let x = ((input_rect.left + 8.0) * scale).round() as i32;
+    let y = ((input_rect.top + 6.0) * scale).round() as i32;
+    let w = ((input_rect.right - input_rect.left - 16.0) * scale).round() as i32;
+    let h = ((input_rect.bottom - input_rect.top - 12.0) * scale).round() as i32;
+    let _ = SetWindowTextW(edit_hwnd, w!(""));
+    let _ = SetWindowPos(edit_hwnd, None, x, y, w, h, SWP_NOZORDER);
+    let _ = ShowWindow(edit_hwnd, SW_SHOW);
+    let _ = SetFocus(Some(edit_hwnd));
+}
+
+unsafe fn close_pw_edit_control(hwnd: HWND, cell: &RefCell<AppController>) {
+    let edit_hwnd = cell.borrow().pw_edit_hwnd;
+    if let Some(edit_hwnd) = edit_hwnd {
+        let _ = ShowWindow(edit_hwnd, SW_HIDE);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+unsafe fn focus_pw_edit_control(cell: &RefCell<AppController>) {
+    let edit_hwnd = cell.borrow().pw_edit_hwnd;
+    if let Some(edit_hwnd) = edit_hwnd {
+        let _ = SetFocus(Some(edit_hwnd));
+    }
+}
+
 unsafe fn flush_taskbar(hwnd: HWND) {
     loop {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<AppController>;
@@ -1190,6 +1379,9 @@ unsafe fn run_pending_action(hwnd: HWND, cell: &RefCell<AppController>, action: 
     match action {
         PendingUiAction::OpenEdit(text) => open_edit_control(hwnd, cell, &text),
         PendingUiAction::CloseEdit => close_edit_control(hwnd, cell),
+        PendingUiAction::OpenPwEdit => open_pw_edit_control(hwnd, cell),
+        PendingUiAction::ClosePwEdit => close_pw_edit_control(hwnd, cell),
+        PendingUiAction::FocusPwEdit => focus_pw_edit_control(cell),
         PendingUiAction::SetAlwaysOnTop(top) => {
             let z = if top { HWND_TOPMOST } else { HWND_NOTOPMOST };
             let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -1300,6 +1492,40 @@ unsafe extern "system" fn edit_subclass_proc(
             }
             if wparam.0 == VK_ESCAPE.0 as usize {
                 let _ = PostMessageW(Some(parent), WM_APP_MODAL_CANCEL, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if wparam.0 == VK_A.0 as usize && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            if wparam.0 == '\r' as usize || wparam.0 == '\n' as usize || wparam.0 == 0x1B || wparam.0 == 1 {
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, umsg, wparam, lparam)
+}
+
+unsafe extern "system" fn pw_edit_subclass_proc(
+    hwnd: HWND,
+    umsg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let parent = HWND(ref_data as *mut _);
+    match umsg {
+        WM_KEYDOWN => {
+            if wparam.0 == VK_RETURN.0 as usize {
+                let _ = PostMessageW(Some(parent), WM_APP_PW_SUBMIT, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if wparam.0 == VK_ESCAPE.0 as usize {
+                let _ = PostMessageW(Some(parent), WM_APP_PW_CANCEL, WPARAM(0), LPARAM(0));
                 return LRESULT(0);
             }
             if wparam.0 == VK_A.0 as usize && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
@@ -1526,6 +1752,8 @@ unsafe extern "system" fn wnd_proc(
                 if wparam.0 == VK_ESCAPE.0 as usize {
                     if ctrl.state.single_zip_modal.visible {
                         ctrl.handle_modal_cancel()
+                    } else if ctrl.state.password_modal.visible {
+                        ctrl.handle_pw_cancel()
                     } else if ctrl.state.portable_modal.visible {
                         ctrl.state.portable_modal.visible = false;
                         ctrl.request_repaint();
@@ -1537,6 +1765,7 @@ unsafe extern "system" fn wnd_proc(
                     None
                 }
             };
+            flush_taskbar(hwnd);
             if let Some(action) = pending {
                 run_pending_action(hwnd, cell, action);
             }
@@ -1601,6 +1830,22 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_APP_PW_SUBMIT => {
+            let pending = cell.borrow_mut().handle_pw_submit();
+            flush_taskbar(hwnd);
+            if let Some(action) = pending {
+                run_pending_action(hwnd, cell, action);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_PW_CANCEL => {
+            let pending = cell.borrow_mut().handle_pw_cancel();
+            flush_taskbar(hwnd);
+            if let Some(action) = pending {
+                run_pending_action(hwnd, cell, action);
+            }
+            return LRESULT(0);
+        }
         WM_CLOSE => {
             let ctrl = cell.borrow();
             if let Some(token) = &ctrl.cancel_token {
@@ -1618,6 +1863,9 @@ unsafe extern "system" fn wnd_proc(
                 let ctrl = boxed.into_inner();
                 let _ = DeleteObject(ctrl.edit_bg_brush.into());
                 if let Some(f) = ctrl.edit_font {
+                    let _ = DeleteObject(f.into());
+                }
+                if let Some(f) = ctrl.pw_edit_font {
                     let _ = DeleteObject(f.into());
                 }
                 let _ = DeleteObject(ctrl.bg_brush.into());
@@ -1768,6 +2016,9 @@ fn main() {
         let start_always_on_top = settings.always_on_top;
         let mut state = UiState::new(settings, is_admin);
         state.checkboxes = renderer.compute_checkbox_layouts();
+        let (pw_save_full_rect, pw_save_box_rect) = renderer.compute_password_save_rects();
+        state.password_modal.save_full_rect = pw_save_full_rect;
+        state.password_modal.save_box_rect = pw_save_box_rect;
 
         let (event_tx, event_rx) = mpsc::channel();
         let sink = make_event_sink(event_tx, hwnd.0 as isize, WM_APP_EVENT);
@@ -1775,8 +2026,10 @@ fn main() {
         let controller = Box::new(RefCell::new(AppController {
             hwnd,
             edit_hwnd: None,
+            pw_edit_hwnd: None,
             edit_bg_brush,
             edit_font: None,
+            pw_edit_font: None,
             bg_brush,
             renderer,
             state,
@@ -1897,14 +2150,19 @@ mod tests {
             settings.delete_zip = false;
             let mut state = UiState::new(settings, false);
             state.checkboxes = renderer.compute_checkbox_layouts();
+            let (pw_save_full_rect, pw_save_box_rect) = renderer.compute_password_save_rects();
+            state.password_modal.save_full_rect = pw_save_full_rect;
+            state.password_modal.save_box_rect = pw_save_box_rect;
 
             let (tx, rx) = mpsc::channel();
             let sink = make_event_sink(tx.clone(), hwnd.0 as isize, WM_APP_EVENT);
             let controller = Box::into_raw(Box::new(RefCell::new(AppController {
                 hwnd,
                 edit_hwnd: None,
+                pw_edit_hwnd: None,
                 edit_bg_brush,
                 edit_font: None,
+                pw_edit_font: None,
                 bg_brush,
                 renderer,
                 state,
