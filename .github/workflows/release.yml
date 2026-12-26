@@ -2,26 +2,15 @@ name: Release
 
 # Manual release dispatch restricted to repository owner.
 #
-# This workflow inspects all commits merged since the last release tag:
-#   * "feat: ...", "fix: ...", "perf: ...", "refactor: ..."        -> patch bump
-#   * "feat!: ..." or a "BREAKING CHANGE:" commit body             -> major bump
-#   * minor bumps are triggered via manual override (force_increment: minor)
-#
-# Multiple PRs can be merged into main over time, and a release will only
-# be cut when the repo owner manually triggers this workflow.
+# Supply the exact release version to publish (e.g. "0.5.3" or "v0.5.3").
+# Versions are stamped during the build only; no version-bump PR is opened.
 on:
   workflow_dispatch:
     inputs:
-      force_increment:
-        description: 'Override increment type (default: auto based on commits)'
-        required: false
-        default: 'auto'
-        type: choice
-        options:
-          - auto
-          - patch
-          - minor
-          - major
+      version:
+        description: 'Release version to publish (e.g. 0.5.3 or v0.5.3)'
+        required: true
+        type: string
       featured_notes:
         description: 'Optional Markdown featured list shown above generated PR notes'
         required: false
@@ -30,7 +19,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 # Queue releases rather than cancelling an in-flight one.
 concurrency:
@@ -50,113 +38,48 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # Full history + tags are required to diff against the last release.
+          # Full history + tags are required to check for existing release tags.
           fetch-depth: 0
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Decide whether to release
-        id: decide
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          # Sort by version descending, not alphabetically (v1.10.0 > v1.9.0).
-          $lastTag = git tag --list 'v*' --sort=-v:refname | Select-Object -First 1
-
-          if (-not $lastTag) {
-            # No releases yet: always publish the first one.
-            "release=true"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "reason=first release" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            Write-Host "No existing release tags. Publishing first release."
-            exit 0
-          }
-
-          "last_tag=$lastTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
-          $subjects = @(git log "$lastTag..HEAD" --pretty=format:'%s')
-          $bodies   = @(git log "$lastTag..HEAD" --pretty=format:'%b')
-
-          Write-Host "Commits since ${lastTag}: $($subjects.Count)"
-
-          $forceIncrement = '${{ inputs.force_increment }}'
-          if ($forceIncrement -and $forceIncrement -ne 'auto') {
-            "release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "increment=$forceIncrement" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "reason=manual dispatch override ($forceIncrement)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            Write-Host "Manual trigger: forced increment '$forceIncrement'."
-            exit 0
-          }
-
-          $releasable = @($subjects | Where-Object {
-            $_ -match '^(feat|fix|perf|refactor)(\([^)]*\))?!?:'
-          })
-
-          # (?m) is required: git log concatenates every commit body into a single
-          # string, so without it "^" only matches the oldest commit's body.
-          $breaking = @($subjects | Where-Object {
-            $_ -match '^[a-zA-Z]+(\([^)]*\))?!:'
-          }).Count -gt 0
-          $breaking = $breaking -or (@($bodies | Where-Object {
-            $_ -match '(?m)^\s*BREAKING[ -]CHANGE:'
-          }).Count -gt 0)
-
-          if ($releasable.Count -eq 0 -and -not $breaking) {
-            "release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "reason=no releasable commits" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            Write-Host "No feat/fix/perf/refactor commits since ${lastTag}. Skipping release."
-            foreach ($s in $subjects) { Write-Host "  - $s" }
-            exit 0
-          }
-
-          if ($breaking) { $increment = 'major' }
-          else           { $increment = 'patch' }
-
-          "release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "increment=$increment" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "reason=$($releasable.Count) releasable commit(s), $increment bump" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Found $($releasable.Count) releasable commit(s) since ${lastTag}; $increment bump."
-
-      - name: Compute version
+      - name: Validate version
         id: version
-        if: steps.decide.outputs.release == 'true'
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $lastTag = '${{ steps.decide.outputs.last_tag }}'
-          $increment = '${{ steps.decide.outputs.increment }}'
+          $raw = "$env:INPUT_VERSION".Trim()
+          if (-not $raw) {
+            throw "Input 'version' is required (e.g. 0.5.3 or v0.5.3)."
+          }
 
-          if (-not $lastTag) {
-            $version = '0.1.0'
-          } else {
-            $clean = $lastTag.TrimStart('v')
-            $parts = $clean.Split('.')
-            $major = [int]$parts[0]
-            $minor = [int]$parts[1]
-            $patch = [int]$parts[2]
+          $version = $raw -replace '^v', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid version '$raw'. Expected semver like 0.5.3 or v0.5.3."
+          }
 
-            switch ($increment) {
-              'major' { $version = '' + ($major + 1) + '.0.0' }
-              'minor' { $version = '' + $major + '.' + ($minor + 1) + '.0' }
-              default { $version = '' + $major + '.' + $minor + '.' + ($patch + 1) }
-            }
+          git rev-parse -q --verify "refs/tags/v$version" | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Tag v$version already exists."
           }
 
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Publishing version: v$version"
 
       - name: Rust cache
-        if: steps.decide.outputs.release == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Stamp release version
-        if: steps.decide.outputs.release == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = '${{ steps.version.outputs.version }}'
+          $version = $env:RELEASE_VERSION
 
           $cargoPath = (Resolve-Path 'crates/archive-helper-gui/Cargo.toml').Path
           $cargo = [System.IO.File]::ReadAllText($cargoPath)
@@ -169,11 +92,12 @@ jobs:
           [System.IO.File]::WriteAllText($nsiPath, $nsi)
 
       - name: Build NSIS installer and release executable
-        if: steps.decide.outputs.release == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = '${{ steps.version.outputs.version }}'
+          $version = $env:RELEASE_VERSION
 
           cargo build --release -p archive-helper-gui
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
@@ -193,43 +117,7 @@ jobs:
           & $makensisPath "/DVERSION=$version" "/DSRC_EXE=..\..\target\release\ArchiveHelper.exe" "/DOUT_FILE=$outExe" "/DICON_PATH=icons\icon.ico" 'crates/archive-helper-gui/installer.nsi'
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
 
-      - name: Open version bump PR
-        if: steps.decide.outputs.release == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = '${{ steps.version.outputs.version }}'
-          $base = '${{ github.ref_name }}'
-          $branch = "chore/release-bump-v$version"
-
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add crates/archive-helper-gui/Cargo.toml crates/archive-helper-gui/installer.nsi Cargo.lock
-          git diff --cached --quiet
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Versions already up to date; skipping bump PR."
-            exit 0
-          }
-
-          git checkout -B $branch
-          git commit -m "chore(release): bump version to v$version"
-          git push --force origin $branch
-
-          $existing = gh pr list --head $branch --base $base --state open --json number --jq '.[0].number'
-          if ($existing) {
-            Write-Host "Updated existing bump PR #$existing."
-          } else {
-            gh pr create `
-              --base $base `
-              --head $branch `
-              --title "chore(release): bump version to v$version" `
-              --body "Automated version bump for release v$version.`n`nUpdates ``crates/archive-helper-gui/Cargo.toml``, ``crates/archive-helper-gui/installer.nsi``, and ``Cargo.lock`` to match the released tag."
-          }
-
       - name: Create GitHub Release and attach artifacts
-        if: steps.decide.outputs.release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
@@ -242,8 +130,9 @@ jobs:
 
       - name: Summary
         if: always()
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        shell: pwsh
         run: |
-          Write-Host "last tag:  ${{ steps.decide.outputs.last_tag }}"
-          Write-Host "reason:    ${{ steps.decide.outputs.reason }}"
-          Write-Host "version:   ${{ steps.version.outputs.version }}"
-          Write-Host "release:   ${{ steps.decide.outputs.release }}"
+          Write-Host "version: $env:RELEASE_VERSION"
+          Write-Host "tag:     v$env:RELEASE_VERSION"
