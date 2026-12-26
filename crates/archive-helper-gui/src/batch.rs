@@ -35,6 +35,7 @@ pub struct BatchInitPayload {
 pub struct ItemCompletedPayload {
     pub id: String,
     pub success: bool,
+    pub cancelled: bool,
     pub bytes: u64,
     pub files: usize,
 }
@@ -53,6 +54,7 @@ pub struct ProgressPayload {
 #[derive(Debug, Clone)]
 pub struct CompletedPayload {
     pub success: bool,
+    pub cancelled: bool,
     pub is_zip: bool,
     pub total_bytes: u64,
     pub total_files: usize,
@@ -141,13 +143,34 @@ pub(crate) fn scan_zip_source(path: &Path, predict_ext: bool) -> (u64, usize, Op
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parallel_scan_items<T, F>(items: &[String], fast: bool, scan_fn: F) -> Vec<T>
 where
     T: Send + Clone + Default,
     F: Fn(&Path) -> T + Sync,
 {
+    parallel_scan_items_cancellable(items, fast, None, scan_fn)
+}
+
+pub(crate) fn parallel_scan_items_cancellable<T, F>(
+    items: &[String],
+    fast: bool,
+    cancel_token: Option<&CancellationToken>,
+    scan_fn: F,
+) -> Vec<T>
+where
+    T: Send + Clone + Default,
+    F: Fn(&Path) -> T + Sync,
+{
     if !fast || items.len() <= 1 {
-        return items.iter().map(|p| scan_fn(Path::new(p))).collect();
+        let mut results = vec![T::default(); items.len()];
+        for (idx, p) in items.iter().enumerate() {
+            if cancel_token.is_some_and(|t| t.check_cancelled().is_err()) {
+                break;
+            }
+            results[idx] = scan_fn(Path::new(p));
+        }
+        return results;
     }
 
     let worker_count = std::thread::available_parallelism()
@@ -165,6 +188,9 @@ where
             handles.push(s.spawn(|| {
                 let mut local = Vec::new();
                 loop {
+                    if cancel_token.is_some_and(|t| t.check_cancelled().is_err()) {
+                        break;
+                    }
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     if idx >= items.len() {
                         break;
@@ -390,7 +416,21 @@ pub fn start_zip_batch(
 
         let (init_items, tasks): (Vec<QueueItemInit>, Vec<BatchTask>) =
             if let Some(custom_name) = single_zip_name {
-                let scanned = parallel_scan_items(&items, fast, quick_scan_folder);
+                let scanned =
+                    parallel_scan_items_cancellable(&items, fast, Some(&cancel_token), quick_scan_folder);
+                if cancel_token.is_cancelled() {
+                    sink(AppEvent::OpCompleted(CompletedPayload {
+                        success: false,
+                        cancelled: true,
+                        is_zip: true,
+                        total_bytes: 0,
+                        total_files: 0,
+                        items_completed: 0,
+                        total_items: 1,
+                        error_message: Some("Operation cancelled".to_string()),
+                    }));
+                    return;
+                }
                 let mut total_b = 0u64;
                 let mut total_f = 0usize;
                 for &(b, f) in &scanned {
@@ -411,8 +451,26 @@ pub fn start_zip_batch(
                 }];
                 (init, tasks)
             } else {
-                let scanned =
-                    parallel_scan_items(&items, fast, |p| scan_zip_source(p, predict_ext));
+                let total_count = items.len();
+                let scanned = parallel_scan_items_cancellable(
+                    &items,
+                    fast,
+                    Some(&cancel_token),
+                    |p| scan_zip_source(p, predict_ext),
+                );
+                if cancel_token.is_cancelled() {
+                    sink(AppEvent::OpCompleted(CompletedPayload {
+                        success: false,
+                        cancelled: true,
+                        is_zip: true,
+                        total_bytes: 0,
+                        total_files: 0,
+                        items_completed: 0,
+                        total_items: total_count,
+                        error_message: Some("Operation cancelled".to_string()),
+                    }));
+                    return;
+                }
                 let init: Vec<QueueItemInit> = items
                     .iter()
                     .zip(scanned.iter())
@@ -514,8 +572,19 @@ pub fn start_zip_batch(
                     sink(AppEvent::ItemCompleted(ItemCompletedPayload {
                         id,
                         success: true,
+                        cancelled: false,
                         bytes: res.bytes_written,
                         files: res.files_archived,
+                    }));
+                }
+                BatchTaskResult::Zip(Err(ArchiveError::Cancelled)) => {
+                    completed_count.fetch_add(1, Ordering::Relaxed);
+                    sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                        id,
+                        success: false,
+                        cancelled: true,
+                        bytes: 0,
+                        files: 0,
                     }));
                 }
                 BatchTaskResult::Zip(Err(e)) => {
@@ -526,6 +595,7 @@ pub fn start_zip_batch(
                     sink(AppEvent::ItemCompleted(ItemCompletedPayload {
                         id,
                         success: false,
+                        cancelled: false,
                         bytes: 0,
                         files: 0,
                     }));
@@ -539,16 +609,21 @@ pub fn start_zip_batch(
         let cancelled = cancel_token.is_cancelled();
         let incomplete = items_succeeded < total_items;
         let success = first_error.is_none() && !cancelled && !incomplete;
-        let error_message = first_error.or_else(|| {
-            if cancelled || incomplete {
-                Some("Operation cancelled".to_string())
-            } else {
-                None
-            }
-        });
+        let error_message = if cancelled {
+            Some("Operation cancelled".to_string())
+        } else {
+            first_error.or_else(|| {
+                if incomplete {
+                    Some("Operation cancelled".to_string())
+                } else {
+                    None
+                }
+            })
+        };
 
         sink(AppEvent::OpCompleted(CompletedPayload {
             success,
+            cancelled,
             is_zip: true,
             total_bytes,
             total_files,
@@ -598,7 +673,22 @@ pub fn start_unzip_batch(
             password,
         };
 
-        let scanned = parallel_scan_items(&items, fast, quick_scan_zip);
+        let total_count = items.len();
+        let scanned =
+            parallel_scan_items_cancellable(&items, fast, Some(&cancel_token), quick_scan_zip);
+        if cancel_token.is_cancelled() {
+            sink(AppEvent::OpCompleted(CompletedPayload {
+                success: false,
+                cancelled: true,
+                is_zip: false,
+                total_bytes: 0,
+                total_files: 0,
+                items_completed: 0,
+                total_items: total_count,
+                error_message: Some("Operation cancelled".to_string()),
+            }));
+            return;
+        }
 
         let init_items: Vec<QueueItemInit> = items
             .iter()
@@ -691,6 +781,7 @@ pub fn start_unzip_batch(
                     sink(AppEvent::ItemCompleted(ItemCompletedPayload {
                         id,
                         success: true,
+                        cancelled: false,
                         bytes: res.bytes_extracted,
                         files: res.files_extracted,
                     }));
@@ -705,10 +796,21 @@ pub fn start_unzip_batch(
                         sink(AppEvent::ItemCompleted(ItemCompletedPayload {
                             id,
                             success: false,
+                            cancelled: false,
                             bytes: 0,
                             files: 0,
                         }));
                     }
+                }
+                BatchTaskResult::Unzip(Err(ArchiveError::Cancelled)) => {
+                    completed_count.fetch_add(1, Ordering::Relaxed);
+                    sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                        id,
+                        success: false,
+                        cancelled: true,
+                        bytes: 0,
+                        files: 0,
+                    }));
                 }
                 BatchTaskResult::Unzip(Err(e)) => {
                     if first_error.is_none() {
@@ -718,6 +820,7 @@ pub fn start_unzip_batch(
                     sink(AppEvent::ItemCompleted(ItemCompletedPayload {
                         id,
                         success: false,
+                        cancelled: false,
                         bytes: 0,
                         files: 0,
                     }));
@@ -736,7 +839,7 @@ pub fn start_unzip_batch(
                 let saved = crate::passwords::load();
                 let mut last_working: Option<String> = None;
                 for (id, path_str) in pw_failed {
-                    if cancel_token.is_cancelled() {
+                    if cancel_token.check_cancelled().is_err() {
                         break;
                     }
                     let mut candidates: Vec<String> = Vec::with_capacity(saved.len() + 1);
@@ -751,7 +854,7 @@ pub fn start_unzip_batch(
 
                     let mut outcome = Err(ArchiveError::PasswordRequired);
                     for cand in candidates {
-                        if cancel_token.is_cancelled() {
+                        if cancel_token.check_cancelled().is_err() {
                             outcome = Err(ArchiveError::Cancelled);
                             break;
                         }
@@ -811,12 +914,23 @@ pub fn start_unzip_batch(
                             sink(AppEvent::ItemCompleted(ItemCompletedPayload {
                                 id,
                                 success: true,
+                                cancelled: false,
                                 bytes: res.bytes_extracted,
                                 files: res.files_extracted,
                             }));
                         }
                         Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword) => {
                             still_locked_paths.push(path_str);
+                        }
+                        Err(ArchiveError::Cancelled) => {
+                            completed_count.fetch_add(1, Ordering::Relaxed);
+                            sink(AppEvent::ItemCompleted(ItemCompletedPayload {
+                                id,
+                                success: false,
+                                cancelled: true,
+                                bytes: 0,
+                                files: 0,
+                            }));
                         }
                         Err(e) => {
                             if first_error.is_none() {
@@ -826,6 +940,7 @@ pub fn start_unzip_batch(
                             sink(AppEvent::ItemCompleted(ItemCompletedPayload {
                                 id,
                                 success: false,
+                                cancelled: false,
                                 bytes: 0,
                                 files: 0,
                             }));
@@ -852,16 +967,21 @@ pub fn start_unzip_batch(
         let cancelled = cancel_token.is_cancelled();
         let incomplete = items_succeeded < total_items;
         let success = first_error.is_none() && !cancelled && !incomplete;
-        let error_message = first_error.or_else(|| {
-            if cancelled || incomplete {
-                Some("Operation cancelled".to_string())
-            } else {
-                None
-            }
-        });
+        let error_message = if cancelled {
+            Some("Operation cancelled".to_string())
+        } else {
+            first_error.or_else(|| {
+                if incomplete {
+                    Some("Operation cancelled".to_string())
+                } else {
+                    None
+                }
+            })
+        };
 
         sink(AppEvent::OpCompleted(CompletedPayload {
             success,
+            cancelled,
             is_zip: false,
             total_bytes,
             total_files,

@@ -1,6 +1,6 @@
 use crate::error::ArchiveError;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Stages of an archive operation lifecycle.
@@ -54,22 +54,96 @@ impl ProgressUpdate {
     }
 }
 
-/// Thread-safe cancellation token.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
+struct PauseState {
+    mutex: Mutex<bool>,
+    condvar: Condvar,
+}
+
+/// Thread-safe cancellation and pause token.
+#[derive(Debug, Clone)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    pause_state: Arc<PauseState>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CancellationToken {
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_state: Arc::new(PauseState {
+                mutex: Mutex::new(false),
+                condvar: Condvar::new(),
+            }),
         }
     }
 
-    /// Sets the token to cancelled state.
+    /// Sets the token to cancelled state and wakes any paused worker threads.
     pub fn cancel(&self) {
+        let mut paused = self
+            .pause_state
+            .mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.cancelled.store(true, Ordering::Release);
+        *paused = false;
+        self.paused.store(false, Ordering::Release);
+        self.pause_state.condvar.notify_all();
+    }
+
+    /// Pauses worker threads at their next checkpoint unless already cancelled.
+    pub fn pause(&self) {
+        let mut paused = self
+            .pause_state
+            .mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.cancelled.load(Ordering::Acquire) {
+            *paused = true;
+            self.paused.store(true, Ordering::Release);
+        }
+    }
+
+    /// Resumes paused worker threads.
+    pub fn resume(&self) {
+        let mut paused = self
+            .pause_state
+            .mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *paused = false;
+        self.paused.store(false, Ordering::Release);
+        self.pause_state.condvar.notify_all();
+    }
+
+    /// Toggles pause state and returns the resulting `is_paused` state.
+    pub fn toggle_pause(&self) -> bool {
+        let mut paused = self
+            .pause_state
+            .mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            *paused = false;
+            self.paused.store(false, Ordering::Release);
+            self.pause_state.condvar.notify_all();
+            return false;
+        }
+        let next = !*paused;
+        *paused = next;
+        self.paused.store(next, Ordering::Release);
+        if !next {
+            self.pause_state.condvar.notify_all();
+        }
+        next
     }
 
     /// Returns true if cancellation has been requested.
@@ -78,9 +152,39 @@ impl CancellationToken {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    /// Helper to return `Err(ArchiveError::Cancelled)` if cancelled.
+    /// Returns true if pause is currently active.
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Helper to return `Err(ArchiveError::Cancelled)` if cancelled, or block while paused.
+    #[inline]
     pub fn check_cancelled(&self) -> Result<(), ArchiveError> {
         if self.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        if self.paused.load(Ordering::Acquire) {
+            return self.wait_while_paused();
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn wait_while_paused(&self) -> Result<(), ArchiveError> {
+        let mut paused = self
+            .pause_state
+            .mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while *paused && !self.cancelled.load(Ordering::Acquire) {
+            paused = self
+                .pause_state
+                .condvar
+                .wait(paused)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if self.cancelled.load(Ordering::Acquire) {
             Err(ArchiveError::Cancelled)
         } else {
             Ok(())
@@ -455,5 +559,62 @@ mod tests {
         assert_eq!(updates[1].bytes_processed, 500);
         assert_eq!(updates[2].stage, OperationStage::Completed);
         assert_eq!(updates[2].files_processed, 1);
+    }
+
+    #[test]
+    fn test_cancellation_token_pause_resume_and_cancel() {
+        let token = CancellationToken::new();
+        assert!(!token.is_paused());
+        assert!(!token.is_cancelled());
+        assert!(token.check_cancelled().is_ok());
+
+        token.pause();
+        assert!(token.is_paused());
+
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let t1 = token.clone();
+        let h1 = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let res = t1.check_cancelled();
+            let _ = done_tx.send(res);
+        });
+        entered_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(40)).is_err());
+
+        token.resume();
+        assert!(!token.is_paused());
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
+        h1.join().unwrap();
+
+        // Cancel while paused wakes worker immediately with Err(Cancelled)
+        assert!(token.toggle_pause());
+        assert!(token.is_paused());
+        let (entered2_tx, entered2_rx) = crossbeam_channel::bounded(1);
+        let (done2_tx, done2_rx) = crossbeam_channel::bounded(1);
+        let t2 = token.clone();
+        let h2 = std::thread::spawn(move || {
+            let _ = entered2_tx.send(());
+            let res = t2.check_cancelled();
+            let _ = done2_tx.send(res);
+        });
+        entered2_rx.recv().unwrap();
+        assert!(done2_rx.recv_timeout(Duration::from_millis(40)).is_err());
+
+        token.cancel();
+        assert!(token.is_cancelled());
+        assert!(!token.is_paused());
+        assert!(matches!(
+            done2_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(ArchiveError::Cancelled)
+        ));
+        h2.join().unwrap();
+
+        // Pause after cancel must remain a no-op
+        token.pause();
+        assert!(!token.is_paused());
+        assert!(!token.toggle_pause());
+        assert!(!token.is_paused());
+        assert!(matches!(token.check_cancelled(), Err(ArchiveError::Cancelled)));
     }
 }

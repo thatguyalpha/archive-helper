@@ -68,11 +68,11 @@ use render::Renderer;
 use settings::AppSettings;
 use taskbar::{TaskbarProgress, TaskbarState, PROGRESS_TOTAL};
 use ui_types::{
-    format_bytes, password_modal_rects, portable_modal_rects, pt_in_rect, single_zip_modal_rects,
-    DragHighlight, HitTarget, QueueItemState, UiState, BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT,
-    BTN_EXIT_RECT, BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT, BTN_SETTINGS_RECT,
-    BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT, DROP_UNZIP_RECT, DROP_ZIP_RECT, GLOBAL_PROGRESS_RECT,
-    WINDOW_HEIGHT, WINDOW_WIDTH,
+    format_bytes, operation_control_rects, password_modal_rects, portable_modal_rects, pt_in_rect,
+    single_zip_modal_rects, DragHighlight, HitTarget, QueueItemState, UiState, BTN_ADMIN_RECT,
+    BTN_ALWAYS_ON_TOP_RECT, BTN_EXIT_RECT, BTN_FOLDER_UNZIP_RECT, BTN_FOLDER_ZIP_RECT,
+    BTN_SETTINGS_RECT, BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT, DROP_UNZIP_RECT, DROP_ZIP_RECT,
+    GLOBAL_PROGRESS_RECT, WINDOW_HEIGHT, WINDOW_WIDTH,
 };
 use updater::{InstallMode, UpdateStatus, UpdaterManager};
 
@@ -127,7 +127,7 @@ impl AppController {
     }
 
     fn sync_anim_timer(&mut self) {
-        let needs_anim = self.state.is_operation_running
+        let needs_anim = (self.state.is_operation_running && !self.state.is_paused)
             || (self.state.target_byte_ratio - self.state.anim_byte_ratio).abs() > 0.002
             || (self.state.target_file_ratio - self.state.anim_file_ratio).abs() > 0.002
             || (self.state.badge_visible && self.state.badge_alpha < 0.999)
@@ -292,7 +292,17 @@ impl AppController {
         if pt_in_rect(&GLOBAL_PROGRESS_RECT, x, y) {
             return HitTarget::GlobalProgress;
         }
-        if self.state.update_button_visible() && pt_in_rect(&BTN_UPDATE_RECT, x, y) {
+        let update_visible = self.state.update_button_visible();
+        if self.state.is_operation_running {
+            let (pause_rect, cancel_rect) = operation_control_rects(update_visible);
+            if pt_in_rect(&pause_rect, x, y) {
+                return HitTarget::BtnPause;
+            }
+            if pt_in_rect(&cancel_rect, x, y) {
+                return HitTarget::BtnCancel;
+            }
+        }
+        if update_visible && pt_in_rect(&BTN_UPDATE_RECT, x, y) {
             return HitTarget::BtnUpdate;
         }
         if pt_in_rect(&BTN_SETTINGS_RECT, x, y) {
@@ -317,6 +327,9 @@ impl AppController {
     fn is_pointer_target(&self, target: HitTarget) -> bool {
         match target {
             HitTarget::None | HitTarget::PopupQueue => false,
+            HitTarget::BtnPause | HitTarget::BtnCancel => {
+                self.state.is_operation_running && !self.state.is_cancelling
+            }
             HitTarget::BtnAdmin => !self.state.is_admin,
             HitTarget::BtnUpdate => self
                 .state
@@ -406,6 +419,8 @@ impl AppController {
 
     fn execute_zip(&mut self, paths: Vec<String>, single_name: Option<String>) {
         self.state.is_operation_running = true;
+        self.state.is_paused = false;
+        self.state.is_cancelling = false;
         self.state.current_is_zip = true;
         self.state.queue_items = if let Some(ref name) = single_name {
             vec![QueueItemState {
@@ -417,6 +432,7 @@ impl AppController {
                 files_processed: 0,
                 completed: false,
                 success: None,
+                cancelled: false,
                 is_zip: true,
                 anim_byte_ratio: 0.0,
                 anim_file_ratio: 0.0,
@@ -440,6 +456,7 @@ impl AppController {
                         files_processed: 0,
                         completed: false,
                         success: None,
+                        cancelled: false,
                         is_zip: true,
                         anim_byte_ratio: 0.0,
                         anim_file_ratio: 0.0,
@@ -485,6 +502,8 @@ impl AppController {
             return;
         }
         self.state.is_operation_running = true;
+        self.state.is_paused = false;
+        self.state.is_cancelling = false;
         self.state.current_is_zip = false;
         self.state.queue_items = paths
             .iter()
@@ -504,6 +523,7 @@ impl AppController {
                     files_processed: 0,
                     completed: false,
                     success: None,
+                    cancelled: false,
                     is_zip: false,
                     anim_byte_ratio: 0.0,
                     anim_file_ratio: 0.0,
@@ -607,9 +627,21 @@ impl AppController {
         };
         self.state.show_summary = true;
         if self.state.is_operation_running {
-            self.taskbar.set_state(self.compute_running_taskbar_state());
+            self.taskbar.set_state(self.compute_active_taskbar_state());
         }
         self.trigger_auto_scroll(false);
+    }
+
+    fn compute_active_taskbar_state(&self) -> TaskbarState {
+        if self.state.is_paused {
+            let val = match self.compute_running_taskbar_state() {
+                TaskbarState::Normal(v) if v > 0 => v,
+                _ => PROGRESS_TOTAL,
+            };
+            TaskbarState::Paused(val)
+        } else {
+            self.compute_running_taskbar_state()
+        }
     }
 
     fn compute_running_taskbar_state(&self) -> TaskbarState {
@@ -684,6 +716,7 @@ impl AppController {
                             files_processed: 0,
                             completed: false,
                             success: None,
+                            cancelled: false,
                             is_zip: p.is_zip,
                             anim_byte_ratio: 0.0,
                             anim_file_ratio: 0.0,
@@ -691,7 +724,7 @@ impl AppController {
                         .collect();
                     self.rebuild_queue_index();
                     self.reset_progress(p.is_zip);
-                    self.taskbar.set_state(self.compute_running_taskbar_state());
+                    self.taskbar.set_state(self.compute_active_taskbar_state());
                     self.trigger_auto_scroll(true);
                     let is_binary = self.state.settings.use_binary_units;
                     self.state.counter_text = format!("0/{}", p.total_items);
@@ -715,6 +748,7 @@ impl AppController {
                             self.state.completed_items_count += 1;
                         }
                         item.success = Some(p.success);
+                        item.cancelled = p.cancelled;
                         if p.success {
                             if item.total_bytes == 0 {
                                 item.total_bytes = p.bytes;
@@ -793,6 +827,9 @@ impl AppController {
                 }
                 AppEvent::PasswordNeeded(p) => {
                     self.state.is_operation_running = false;
+                    self.state.is_paused = false;
+                    self.state.is_cancelling = false;
+                    self.cancel_token = None;
                     let subtitle = match p.paths.as_slice() {
                         [] => "Archive".to_string(),
                         [single] => std::path::Path::new(single)
@@ -821,6 +858,9 @@ impl AppController {
                 }
                 AppEvent::OpCompleted(res) => {
                     self.state.is_operation_running = false;
+                    self.state.is_paused = false;
+                    self.state.is_cancelling = false;
+                    self.cancel_token = None;
                     let is_binary = self.state.settings.use_binary_units;
                     if res.success {
                         self.state.target_byte_ratio = 1.0;
@@ -858,6 +898,27 @@ impl AppController {
                                 }
                             }
                         }
+                    } else if res.cancelled {
+                        for q in &mut self.state.queue_items {
+                            if !q.completed {
+                                q.completed = true;
+                                q.success = Some(false);
+                                q.cancelled = true;
+                                self.state.completed_items_count += 1;
+                            }
+                        }
+                        self.state.badge_visible = false;
+                        self.state.badge_alpha = 0.0;
+                        self.state.badge_hide_at = None;
+                        self.state.counter_text = if res.items_completed > 0 {
+                            format!("Cancelled ({}/{})", res.items_completed, res.total_items)
+                        } else {
+                            "Cancelled".to_string()
+                        };
+                        self.state.summary_bytes_text.clear();
+                        self.state.summary_files_text.clear();
+                        self.state.show_summary = false;
+                        self.taskbar.clear();
                     } else {
                         for q in &mut self.state.queue_items {
                             if !q.completed {
@@ -975,6 +1036,9 @@ impl AppController {
         self.state.password_modal.wrong_password = false;
         self.state.password_modal.save_checked = false;
         self.state.password_modal.pending_paths.clear();
+        self.state.is_paused = false;
+        self.state.is_cancelling = false;
+        self.cancel_token = None;
         self.state.counter_text.clear();
         self.state.summary_bytes_text.clear();
         self.state.summary_files_text.clear();
@@ -1016,6 +1080,8 @@ impl AppController {
                     | HitTarget::BtnFollow
                     | HitTarget::QueueScrollbar
                     | HitTarget::GlobalProgress
+                    | HitTarget::BtnPause
+                    | HitTarget::BtnCancel
             )
         {
             self.state.popup_pinned = false;
@@ -1066,6 +1132,24 @@ impl AppController {
                     self.show_queue_popup();
                 } else {
                     self.schedule_close_queue_popup(true);
+                }
+            }
+            HitTarget::BtnPause => {
+                if self.state.is_operation_running && !self.state.is_cancelling {
+                    if let Some(token) = &self.cancel_token {
+                        self.state.is_paused = token.toggle_pause();
+                        self.taskbar.set_state(self.compute_active_taskbar_state());
+                    }
+                }
+            }
+            HitTarget::BtnCancel => {
+                if self.state.is_operation_running && !self.state.is_cancelling {
+                    if let Some(token) = &self.cancel_token {
+                        token.cancel();
+                    }
+                    self.state.is_paused = false;
+                    self.state.is_cancelling = true;
+                    self.taskbar.set_state(self.compute_active_taskbar_state());
                 }
             }
             HitTarget::BtnFollow => {
@@ -2359,6 +2443,7 @@ mod tests {
             // Success shows 100% until TIMER_BADGE_HIDE clears it.
             tx.send(AppEvent::OpCompleted(CompletedPayload {
                 success: true,
+                cancelled: false,
                 is_zip: true,
                 total_bytes: 1000,
                 total_files: 2,
@@ -2392,6 +2477,7 @@ mod tests {
             .unwrap();
             tx.send(AppEvent::OpCompleted(CompletedPayload {
                 success: false,
+                cancelled: false,
                 is_zip: false,
                 total_bytes: 0,
                 total_files: 0,
@@ -2432,6 +2518,7 @@ mod tests {
             .unwrap();
             tx.send(AppEvent::OpCompleted(CompletedPayload {
                 success: false,
+                cancelled: false,
                 is_zip: false,
                 total_bytes: 1000,
                 total_files: 1,
@@ -2454,6 +2541,127 @@ mod tests {
             );
             if let Some(token) = &(*ptr).borrow().cancel_token {
                 token.cancel();
+            }
+        }
+
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn test_main_window_pause_resume_and_cancel_controls() {
+        use crate::batch::{BatchInitPayload, CompletedPayload, ProgressPayload, QueueItemInit};
+
+        let (hwnd, ptr, tx) = create_test_window(false, false);
+
+        unsafe {
+            let (pause_rect, cancel_rect) = operation_control_rects(false);
+            let pause_x = (pause_rect.left + pause_rect.right) * 0.5;
+            let pause_y = (pause_rect.top + pause_rect.bottom) * 0.5;
+            let cancel_x = (cancel_rect.left + cancel_rect.right) * 0.5;
+            let cancel_y = (cancel_rect.top + cancel_rect.bottom) * 0.5;
+
+            // Idle: controls are not hit-testable.
+            assert_eq!((*ptr).borrow().hit_test(pause_x, pause_y), HitTarget::None);
+            assert_eq!((*ptr).borrow().hit_test(cancel_x, cancel_y), HitTarget::None);
+
+            // Attach a live token and simulate a running op at 40%.
+            let token = Arc::new(CancellationToken::new());
+            (*ptr).borrow_mut().cancel_token = Some(token.clone());
+            tx.send(AppEvent::OpInit(BatchInitPayload {
+                is_zip: true,
+                total_items: 2,
+                grand_total_bytes: 1000,
+                grand_total_files: 4,
+                items: vec![
+                    QueueItemInit {
+                        id: "item_0".to_string(),
+                        name: "a".to_string(),
+                        total_bytes: 500,
+                        total_files: 2,
+                    },
+                    QueueItemInit {
+                        id: "item_1".to_string(),
+                        name: "b".to_string(),
+                        total_bytes: 500,
+                        total_files: 2,
+                    },
+                ],
+            }))
+            .unwrap();
+            tx.send(AppEvent::OpProgress(ProgressPayload {
+                id: "item_0".to_string(),
+                bytes_processed: 400,
+                total_bytes: 500,
+                files_processed: 1,
+                total_files: 2,
+                current_item_name: Some("a".to_string()),
+                item_index: 0,
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            assert_eq!((*ptr).borrow().hit_test(pause_x, pause_y), HitTarget::BtnPause);
+            assert_eq!((*ptr).borrow().hit_test(cancel_x, cancel_y), HitTarget::BtnCancel);
+            assert_eq!((*ptr).borrow().taskbar.desired_state(), TaskbarState::Normal(400));
+
+            // Click pause -> token paused & taskbar switches to Paused(400).
+            (*ptr).borrow_mut().handle_click(HitTarget::BtnPause, pause_x, pause_y);
+            assert!(token.is_paused());
+            assert!((*ptr).borrow().state.is_paused);
+            assert_eq!((*ptr).borrow().taskbar.desired_state(), TaskbarState::Paused(400));
+
+            // In-flight progress while paused keeps taskbar in Paused state.
+            tx.send(AppEvent::OpProgress(ProgressPayload {
+                id: "item_0".to_string(),
+                bytes_processed: 500,
+                total_bytes: 500,
+                files_processed: 2,
+                total_files: 2,
+                current_item_name: Some("a".to_string()),
+                item_index: 0,
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert_eq!((*ptr).borrow().taskbar.desired_state(), TaskbarState::Paused(500));
+
+            // Click pause again -> resume.
+            (*ptr).borrow_mut().handle_click(HitTarget::BtnPause, pause_x, pause_y);
+            assert!(!token.is_paused());
+            assert!(!(*ptr).borrow().state.is_paused);
+            assert_eq!((*ptr).borrow().taskbar.desired_state(), TaskbarState::Normal(500));
+
+            // Pause then cancel -> unpauses, cancels token, enters cancelling state.
+            (*ptr).borrow_mut().handle_click(HitTarget::BtnPause, pause_x, pause_y);
+            (*ptr).borrow_mut().handle_click(HitTarget::BtnCancel, cancel_x, cancel_y);
+            assert!(token.is_cancelled());
+            assert!(!token.is_paused());
+            assert!(!(*ptr).borrow().state.is_paused);
+            assert!((*ptr).borrow().state.is_cancelling);
+            assert!(!(*ptr).borrow().is_pointer_target(HitTarget::BtnPause));
+            assert!(!(*ptr).borrow().is_pointer_target(HitTarget::BtnCancel));
+
+            // OpCompleted(cancelled=true) clears controls, sets "Cancelled", clears taskbar.
+            tx.send(AppEvent::OpCompleted(CompletedPayload {
+                success: false,
+                cancelled: true,
+                is_zip: true,
+                total_bytes: 500,
+                total_files: 2,
+                items_completed: 1,
+                total_items: 2,
+                error_message: Some("Operation cancelled".to_string()),
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            {
+                let ctrl = (*ptr).borrow();
+                assert!(!ctrl.state.is_operation_running);
+                assert!(!ctrl.state.is_paused);
+                assert!(!ctrl.state.is_cancelling);
+                assert!(ctrl.cancel_token.is_none());
+                assert_eq!(ctrl.state.counter_text, "Cancelled (1/2)");
+                assert_eq!(ctrl.taskbar.desired_state(), TaskbarState::None);
+                assert!(ctrl.state.queue_items.iter().all(|q| q.completed && q.cancelled));
             }
         }
 
