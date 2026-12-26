@@ -67,6 +67,7 @@ use crate::managers::{
 };
 use crate::settings::{AppSettings, QuickOpenCache};
 use crate::svg_path::build_svg_path_geometry;
+use crate::taskbar::{ratio_to_permille, TaskbarProgress, TaskbarState, PROGRESS_TOTAL};
 use crate::ui_types::{format_bytes, pt_in_rect, rect, rgb, rgba};
 
 const ICON_ICO: &[u8] = include_bytes!("../icons/icon.ico");
@@ -192,6 +193,7 @@ struct QuickOpenController {
     pw_wrong: bool,
     last_tick: Instant,
     anim_timer_active: bool,
+    taskbar: TaskbarProgress,
 
     evt_tx: mpsc::Sender<QoEvent>,
     evt_rx: Receiver<QoEvent>,
@@ -504,6 +506,7 @@ impl QuickOpenController {
             pw_wrong: false,
             last_tick: Instant::now(),
             anim_timer_active: false,
+            taskbar: TaskbarProgress::new(hwnd),
             evt_tx,
             evt_rx,
         };
@@ -737,6 +740,7 @@ impl QuickOpenController {
         self.progress_ratio = 0.0;
         self.anim_ratio = 0.0;
         self.progress_label = "Scanning…".to_string();
+        self.taskbar.set_state(TaskbarState::Indeterminate);
 
         let token = Arc::new(CancellationToken::new());
         self.cancel_token = Some(token.clone());
@@ -884,11 +888,20 @@ impl QuickOpenController {
                     } else {
                         format!("{pct}%")
                     };
+                    if total_bytes > 0 {
+                        self.taskbar.set_state(TaskbarState::from_ratio(self.progress_ratio));
+                    } else if total_files > 0 {
+                        self.taskbar
+                            .set_state(TaskbarState::from_ratio(files as f32 / total_files as f32));
+                    } else {
+                        self.taskbar.set_state(TaskbarState::Indeterminate);
+                    }
                 }
                 QoEvent::Done { open_folder } => {
                     self.extracting = false;
                     self.progress_ratio = 1.0;
                     self.anim_ratio = 1.0;
+                    self.taskbar.set_state(TaskbarState::Normal(PROGRESS_TOTAL));
                     action = QoAction::OpenFolderAndClose(open_folder);
                     break;
                 }
@@ -897,15 +910,21 @@ impl QuickOpenController {
                     self.progress_ratio = 0.0;
                     self.anim_ratio = 0.0;
                     self.progress_label.clear();
+                    self.taskbar.set_state(TaskbarState::Paused(PROGRESS_TOTAL));
                     self.pw_modal_visible = true;
                     self.pw_wrong = wrong_password;
                     self.open_pw_edit();
                 }
                 QoEvent::Error(msg) => {
+                    let err_val = match ratio_to_permille(self.progress_ratio) {
+                        0 => PROGRESS_TOTAL,
+                        v => v,
+                    };
                     self.extracting = false;
                     self.progress_ratio = 0.0;
                     self.anim_ratio = 0.0;
                     self.progress_label.clear();
+                    self.taskbar.set_state(TaskbarState::Error(err_val));
                     self.error_message = Some(msg);
                     self.highlight_open_with = true;
                 }
@@ -1022,6 +1041,7 @@ impl QuickOpenController {
     fn cancel_pw(&mut self) {
         self.pw_modal_visible = false;
         self.pw_wrong = false;
+        self.taskbar.clear();
         self.close_pw_edit();
         self.repaint();
     }
@@ -1498,6 +1518,7 @@ unsafe extern "system" fn qo_wnd_proc(
                     QoAction::None
                 }
             };
+            flush_qo_taskbar(hwnd);
             run_qo_action(hwnd, action);
             return LRESULT(0);
         }
@@ -1507,6 +1528,8 @@ unsafe extern "system" fn qo_wnd_proc(
                 let mut ctrl = cell.borrow_mut();
                 if ctrl.pw_modal_visible {
                     ctrl.cancel_pw();
+                    drop(ctrl);
+                    flush_qo_taskbar(hwnd);
                 } else {
                     if let Some(token) = &ctrl.cancel_token {
                         token.cancel();
@@ -1535,6 +1558,7 @@ unsafe extern "system" fn qo_wnd_proc(
                         QoAction::None
                     }
                 };
+                flush_qo_taskbar(hwnd);
                 run_qo_action(hwnd, action);
                 return LRESULT(0);
             }
@@ -1554,6 +1578,7 @@ unsafe extern "system" fn qo_wnd_proc(
         }
         WM_QO_EVENT | WM_QO_CACHE_READY => {
             let action = cell.borrow_mut().drain_events();
+            flush_qo_taskbar(hwnd);
             if let QoAction::OpenFolderAndClose(folder) = action {
                 open_in_file_manager(&folder);
                 close_default_apps_if_open();
@@ -1569,10 +1594,12 @@ unsafe extern "system" fn qo_wnd_proc(
         }
         WM_QO_PW_SUBMIT => {
             cell.borrow_mut().submit_pw();
+            flush_qo_taskbar(hwnd);
             return LRESULT(0);
         }
         WM_QO_PW_CANCEL => {
             cell.borrow_mut().cancel_pw();
+            flush_qo_taskbar(hwnd);
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -1604,9 +1631,35 @@ unsafe extern "system" fn qo_wnd_proc(
             PostQuitMessage(0);
             return LRESULT(0);
         }
-        _ => {}
+        _ => {
+            if crate::taskbar::is_button_created_message(msg) {
+                cell.borrow_mut().taskbar.handle_button_created_msg(msg);
+                flush_qo_taskbar(hwnd);
+                return LRESULT(0);
+            }
+        }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn flush_qo_taskbar(hwnd: HWND) {
+    loop {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<QuickOpenController>;
+        if ptr.is_null() {
+            break;
+        }
+        let Some(sync) = (*ptr).borrow_mut().taskbar.begin_sync() else {
+            break;
+        };
+        let done = sync.run();
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<QuickOpenController>;
+        if ptr.is_null() {
+            break;
+        }
+        if !(*ptr).borrow_mut().taskbar.finish_sync(done) {
+            break;
+        }
+    }
 }
 
 unsafe fn run_qo_action(hwnd: HWND, action: QoAction) {
