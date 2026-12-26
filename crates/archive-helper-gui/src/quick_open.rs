@@ -934,6 +934,10 @@ impl QuickOpenController {
                         return;
                     }
                     Err(e) => {
+                        crate::error_log::append_entry(
+                            "quick_open",
+                            &format!("{}: {e}", p.display()),
+                        );
                         post(QoEvent::Error(e.to_string()));
                         return;
                     }
@@ -1155,6 +1159,10 @@ impl QuickOpenController {
                             return QoAction::Close;
                         }
                         Err(e) => {
+                            crate::error_log::append_entry(
+                                "quick_open",
+                                &format!("Failed to launch {}: {e}", mgr.exe_path),
+                            );
                             self.error_message = Some(e);
                         }
                     }
