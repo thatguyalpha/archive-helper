@@ -100,6 +100,7 @@ enum QoHit {
     BtnSettings,
     PwCancel,
     PwSubmit,
+    PwSavePass,
 }
 
 #[derive(Clone)]
@@ -118,6 +119,7 @@ enum QoAction {
     OpenFolderAndClose(PathBuf),
     OpenPwEdit,
     ClosePwEdit,
+    FocusPwEdit,
 }
 
 enum QoEvent {
@@ -193,6 +195,9 @@ struct QuickOpenController {
 
     pw_modal_visible: bool,
     pw_wrong: bool,
+    pw_save_checked: bool,
+    pw_save_full_rect: D2D_RECT_F,
+    pw_save_box_rect: D2D_RECT_F,
     last_tick: Instant,
     anim_timer_active: bool,
     taskbar: TaskbarProgress,
@@ -458,6 +463,7 @@ impl QuickOpenController {
         };
 
         let checkboxes = compute_qo_checkboxes(&dwrite, &fmt_chk);
+        let (pw_save_full_rect, pw_save_box_rect) = compute_pw_save_rects(&dwrite, &fmt_chk);
         let (evt_tx, evt_rx) = mpsc::channel();
 
         let mut this = Self {
@@ -506,6 +512,9 @@ impl QuickOpenController {
             highlight_open_with: false,
             pw_modal_visible: false,
             pw_wrong: false,
+            pw_save_checked: false,
+            pw_save_full_rect,
+            pw_save_box_rect,
             last_tick: Instant::now(),
             anim_timer_active: false,
             taskbar: TaskbarProgress::new(hwnd),
@@ -686,6 +695,9 @@ impl QuickOpenController {
     fn hit_test(&self, x: f32, y: f32) -> QoHit {
         if self.pw_modal_visible {
             let (_, _, cancel_r, submit_r) = pw_modal_rects();
+            if pt_in_rect(&self.pw_save_full_rect, x, y) {
+                return QoHit::PwSavePass;
+            }
             if pt_in_rect(&cancel_r, x, y) {
                 return QoHit::PwCancel;
             }
@@ -732,7 +744,7 @@ impl QuickOpenController {
         }
     }
 
-    fn start_extract(&mut self, password: Option<String>) {
+    fn start_extract(&mut self, password: Option<String>, save_password_on_success: bool) {
         if self.extracting || self.paths.is_empty() {
             return;
         }
@@ -785,6 +797,10 @@ impl QuickOpenController {
                     .sum();
             }
 
+            let is_manual_pw = password.is_some();
+            let manual_pw = password.clone();
+            let mut active_password = password;
+            let mut saved_candidates: Option<Vec<String>> = None;
             let mut done_bytes = 0u64;
             let mut done_files = 0usize;
             let mut last_out_dir: Option<PathBuf> = None;
@@ -794,40 +810,77 @@ impl QuickOpenController {
                     post(QoEvent::Error("Cancelled".to_string()));
                     return;
                 }
-                let opts = UnzipOptions {
-                    delete_original,
-                    keep_top_dir,
-                    destination_dir: None,
-                    keep_mtime,
-                    max_threads: Some(per_job_threads),
-                    password: password.clone(),
-                };
-                let coordinator = BatchCoordinator::new(1);
-                let task = BatchTask::Unzip {
-                    id: "qo".to_string(),
-                    archive_path: p.clone(),
-                    options: opts,
-                };
-                let (prx, rrx) = coordinator.execute_batch(vec![task], Some((*token).clone()));
-                let post_prog = post.clone();
-                let base_b = done_bytes;
-                let base_f = done_files;
-                let forward = std::thread::spawn(move || {
-                    while let Ok(upd) = prx.recv() {
-                        post_prog(QoEvent::Progress {
-                            bytes: base_b.saturating_add(upd.bytes_processed),
-                            total_bytes: grand_bytes.max(base_b.saturating_add(upd.total_bytes)),
-                            files: base_f.saturating_add(upd.files_processed),
-                            total_files: grand_files.max(base_f.saturating_add(upd.total_files)),
-                        });
-                    }
-                });
+                let run_attempt = |pw: Option<String>| {
+                    let opts = UnzipOptions {
+                        delete_original,
+                        keep_top_dir,
+                        destination_dir: None,
+                        keep_mtime,
+                        max_threads: Some(per_job_threads),
+                        password: pw,
+                    };
+                    let coordinator = BatchCoordinator::new(1);
+                    let task = BatchTask::Unzip {
+                        id: "qo".to_string(),
+                        archive_path: p.clone(),
+                        options: opts,
+                    };
+                    let (prx, rrx) = coordinator.execute_batch(vec![task], Some((*token).clone()));
+                    let post_prog = post.clone();
+                    let base_b = done_bytes;
+                    let base_f = done_files;
+                    let forward = std::thread::spawn(move || {
+                        while let Ok(upd) = prx.recv() {
+                            post_prog(QoEvent::Progress {
+                                bytes: base_b.saturating_add(upd.bytes_processed),
+                                total_bytes: grand_bytes.max(base_b.saturating_add(upd.total_bytes)),
+                                files: base_f.saturating_add(upd.files_processed),
+                                total_files: grand_files.max(base_f.saturating_add(upd.total_files)),
+                            });
+                        }
+                    });
 
-                let res = match rrx.recv() {
-                    Ok((_, BatchTaskResult::Unzip(r))) => r,
-                    _ => Err(ArchiveError::Cancelled),
+                    let res = match rrx.recv() {
+                        Ok((_, BatchTaskResult::Unzip(r))) => r,
+                        _ => Err(ArchiveError::Cancelled),
+                    };
+                    let _ = forward.join();
+                    res
                 };
-                let _ = forward.join();
+
+                let mut res = run_attempt(active_password.clone());
+                if !is_manual_pw
+                    && matches!(
+                        res,
+                        Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword)
+                    )
+                {
+                    let candidates = saved_candidates.get_or_insert_with(crate::passwords::load);
+                    for candidate in candidates.iter() {
+                        if active_password.as_deref() == Some(candidate.as_str()) {
+                            continue;
+                        }
+                        if token.is_cancelled() {
+                            post(QoEvent::Error("Cancelled".to_string()));
+                            return;
+                        }
+                        match run_attempt(Some(candidate.clone())) {
+                            Ok(ok) => {
+                                crate::passwords::promote_if_present(candidate);
+                                active_password = Some(candidate.clone());
+                                res = Ok(ok);
+                                break;
+                            }
+                            Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword) => {
+                                continue;
+                            }
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                }
 
                 match res {
                     Ok(ok) => {
@@ -840,7 +893,9 @@ impl QuickOpenController {
                         return;
                     }
                     Err(ArchiveError::WrongPassword) => {
-                        post(QoEvent::PasswordNeeded { wrong_password: true });
+                        post(QoEvent::PasswordNeeded {
+                            wrong_password: is_manual_pw,
+                        });
                         return;
                     }
                     Err(ArchiveError::Cancelled) => {
@@ -851,6 +906,12 @@ impl QuickOpenController {
                         post(QoEvent::Error(e.to_string()));
                         return;
                     }
+                }
+            }
+
+            if save_password_on_success {
+                if let Some(ref pw) = manual_pw {
+                    crate::passwords::save_password(pw);
                 }
             }
 
@@ -972,13 +1033,15 @@ impl QuickOpenController {
             return QoAction::None;
         }
         self.pw_modal_visible = false;
-        self.start_extract(Some(pw));
+        let save = self.pw_save_checked;
+        self.start_extract(Some(pw), save);
         QoAction::ClosePwEdit
     }
 
     fn cancel_pw(&mut self) -> QoAction {
         self.pw_modal_visible = false;
         self.pw_wrong = false;
+        self.pw_save_checked = false;
         self.taskbar.clear();
         self.repaint();
         QoAction::ClosePwEdit
@@ -986,7 +1049,7 @@ impl QuickOpenController {
 
     fn handle_click(&mut self, hit: QoHit) -> QoAction {
         match hit {
-            QoHit::BtnUnzip => self.start_extract(None),
+            QoHit::BtnUnzip => self.start_extract(None, false),
             QoHit::BtnOpenWith => {
                 if let Some(ref mgr) = self.desired_manager {
                     match launch_with_manager(&mgr.exe_path, &self.paths) {
@@ -1012,6 +1075,11 @@ impl QuickOpenController {
             }
             QoHit::PwCancel => return self.cancel_pw(),
             QoHit::PwSubmit => return self.submit_pw(),
+            QoHit::PwSavePass => {
+                self.pw_save_checked = !self.pw_save_checked;
+                self.repaint();
+                return QoAction::FocusPwEdit;
+            }
             QoHit::None => {}
         }
         self.repaint();
@@ -1222,6 +1290,44 @@ impl QuickOpenController {
                 draw_text(&rt, &brush, &self.fmt_small, &self.header_label, rect(box_r.left + 16.0, box_r.top + 34.0, box_r.right - 16.0, box_r.top + 52.0), rgb(0x8E8E8E));
                 draw_box(&rt, &brush, input_r, 4.0, rgb(0x242424), if self.pw_wrong { rgb(0xFF6B6B) } else { rgb(0x007ACC) }, 1.2);
 
+                let save_hov = self.hover == QoHit::PwSavePass;
+                let (s_fill, s_border) = match (self.pw_save_checked, save_hov) {
+                    (true, true) => (rgb(0x1A8AD4), rgb(0x1A8AD4)),
+                    (true, false) => (rgb(0x007ACC), rgb(0x007ACC)),
+                    (false, true) => (rgb(0x2E2E2E), rgb(0x007ACC)),
+                    (false, false) => (rgb(0x242424), rgb(0x4A4A4A)),
+                };
+                draw_box(&rt, &brush, self.pw_save_box_rect, 3.0, s_fill, s_border, 1.4);
+                if self.pw_save_checked {
+                    self.draw_svg_stroke(
+                        &rt,
+                        &brush,
+                        &self.geom_check,
+                        (0.0, 0.0, 16.0, 16.0),
+                        rect(
+                            self.pw_save_box_rect.left + 2.0,
+                            self.pw_save_box_rect.top + 2.0,
+                            self.pw_save_box_rect.right - 2.0,
+                            self.pw_save_box_rect.bottom - 2.0,
+                        ),
+                        rgb(0xFFFFFF),
+                        2.0,
+                    );
+                }
+                draw_text(
+                    &rt,
+                    &brush,
+                    &self.fmt_chk,
+                    "save pass",
+                    rect(
+                        self.pw_save_box_rect.right + 5.0,
+                        self.pw_save_full_rect.top,
+                        self.pw_save_full_rect.right + 4.0,
+                        self.pw_save_full_rect.bottom,
+                    ),
+                    rgb(0xCCCCCC),
+                );
+
                 draw_box(&rt, &brush, cancel_r, 5.0, if self.hover == QoHit::PwCancel { rgb(0x333333) } else { rgb(0x262626) }, rgb(0x444444), 1.0);
                 draw_text(&rt, &brush, &self.fmt_btn, "Cancel", cancel_r, rgb(0xCCCCCC));
 
@@ -1272,6 +1378,17 @@ fn measure_text_w(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat, text: &str) 
             })
             .unwrap_or(40.0)
     }
+}
+
+fn compute_pw_save_rects(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat) -> (D2D_RECT_F, D2D_RECT_F) {
+    let (box_r, _, cancel_r, submit_r) = pw_modal_rects();
+    let x = box_r.left + 16.0;
+    let cy = (submit_r.top + submit_r.bottom) * 0.5;
+    let tw = measure_text_w(dwrite, fmt, "save pass");
+    let max_right = (cancel_r.left - 8.0).max(x + 20.0);
+    let full_r = rect(x, cy - 8.0, (x + 15.0 + 5.0 + tw).min(max_right), cy + 8.0);
+    let chk_r = rect(x, cy - 7.5, x + 15.0, cy + 7.5);
+    (full_r, chk_r)
 }
 
 fn compute_qo_checkboxes(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat) -> Vec<QoCheckbox> {
@@ -1669,6 +1786,17 @@ unsafe fn close_pw_edit_control(hwnd: HWND) {
     }
 }
 
+unsafe fn focus_pw_edit_control(hwnd: HWND) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<QuickOpenController>;
+    if ptr.is_null() {
+        return;
+    }
+    let edit_opt = (*ptr).borrow().pw_edit_hwnd;
+    if let Some(edit) = edit_opt {
+        let _ = SetFocus(Some(edit));
+    }
+}
+
 unsafe fn run_qo_action(hwnd: HWND, action: QoAction) {
     match action {
         QoAction::Close => {
@@ -1685,6 +1813,7 @@ unsafe fn run_qo_action(hwnd: HWND, action: QoAction) {
         }
         QoAction::OpenPwEdit => open_pw_edit_control(hwnd),
         QoAction::ClosePwEdit => close_pw_edit_control(hwnd),
+        QoAction::FocusPwEdit => focus_pw_edit_control(hwnd),
         QoAction::None => {}
     }
 }
