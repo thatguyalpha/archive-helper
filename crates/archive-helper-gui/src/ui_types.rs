@@ -25,6 +25,8 @@ pub enum HitTarget {
     ChkKeepTopDir,
     ChkKeepMtimeUnzip,
     GlobalProgress,
+    BtnPause,
+    BtnCancel,
     BtnUpdate,
     BtnSettings,
     BtnUnitMode,
@@ -85,6 +87,7 @@ pub struct QueueItemState {
     pub files_processed: usize,
     pub completed: bool,
     pub success: Option<bool>,
+    pub cancelled: bool,
     pub is_zip: bool,
     pub anim_byte_ratio: f32,
     pub anim_file_ratio: f32,
@@ -136,6 +139,8 @@ pub struct UiState {
     pub drag_highlight: DragHighlight,
 
     pub is_operation_running: bool,
+    pub is_paused: bool,
+    pub is_cancelling: bool,
     pub current_is_zip: bool,
     pub queue_items: Vec<QueueItemState>,
     pub queue_index_by_id: HashMap<String, usize>,
@@ -191,6 +196,8 @@ impl UiState {
             active_target: HitTarget::None,
             drag_highlight: DragHighlight::None,
             is_operation_running: false,
+            is_paused: false,
+            is_cancelling: false,
             current_is_zip: true,
             queue_items: Vec::new(),
             queue_index_by_id: HashMap::new(),
@@ -390,6 +397,19 @@ pub const BTN_ADMIN_RECT: D2D_RECT_F = rect(514.0, 260.0, 550.0, 296.0);
 pub const BTN_UNIT_MODE_RECT: D2D_RECT_F = rect(472.0, 260.0, 508.0, 296.0);
 pub const BTN_SETTINGS_RECT: D2D_RECT_F = rect(430.0, 260.0, 466.0, 296.0);
 pub const BTN_UPDATE_RECT: D2D_RECT_F = rect(388.0, 260.0, 424.0, 296.0);
+
+/// Returns `(pause_rect, cancel_rect)` for the bottom bar controls shown while an operation runs.
+pub fn operation_control_rects(update_visible: bool) -> (D2D_RECT_F, D2D_RECT_F) {
+    let right_anchor = if update_visible {
+        BTN_UPDATE_RECT.left - 6.0
+    } else {
+        BTN_SETTINGS_RECT.left - 6.0
+    };
+    let cancel_rect = rect(right_anchor - 36.0, 260.0, right_anchor, 296.0);
+    let pause_right = cancel_rect.left - 6.0;
+    let pause_rect = rect(pause_right - 36.0, 260.0, pause_right, 296.0);
+    (pause_rect, cancel_rect)
+}
 
 pub fn single_zip_modal_rects(show_error: bool) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
     let w = 360.0;

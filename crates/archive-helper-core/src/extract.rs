@@ -901,6 +901,13 @@ fn extract_stored_pipelined(
                         if ctx.cancellation.is_some_and(CancellationToken::is_cancelled) {
                             return Err(ArchiveError::Cancelled);
                         }
+                        if ctx.cancellation.is_some_and(CancellationToken::is_paused) {
+                            // Release the gate lock before blocking on pause so writers can drain.
+                            drop(used);
+                            check_cancelled(ctx.cancellation)?;
+                            used = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
                         let (next, _) = cvar
                             .wait_timeout(used, Duration::from_millis(20))
                             .unwrap_or_else(|e| e.into_inner());

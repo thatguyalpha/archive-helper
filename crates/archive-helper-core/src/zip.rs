@@ -701,6 +701,38 @@ struct SmallReadResult {
     outcome: ReadOutcome,
 }
 
+fn send_job_with_control(
+    work_tx: &crossbeam_channel::Sender<SmallReadJob>,
+    mut job: SmallReadJob,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), ArchiveError> {
+    if let Some(token) = cancellation {
+        token.check_cancelled()?;
+    }
+    loop {
+        match work_tx.try_send(job) {
+            Ok(()) => return Ok(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                return Err(ArchiveError::Cancelled);
+            }
+            Err(crossbeam_channel::TrySendError::Full(returned)) => {
+                if let Some(token) = cancellation {
+                    token.check_cancelled()?;
+                }
+                match work_tx.send_timeout(returned, Duration::from_millis(50)) {
+                    Ok(()) => return Ok(()),
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(retry)) => {
+                        job = retry;
+                    }
+                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                        return Err(ArchiveError::Cancelled);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn read_small_file_with_pool(
     job: &SmallReadJob,
     disk_path: &Path,
@@ -709,7 +741,7 @@ fn read_small_file_with_pool(
     cancellation: Option<&CancellationToken>,
 ) -> ReadOutcome {
     if let Some(token) = cancellation
-        && token.is_cancelled()
+        && token.check_cancelled().is_err()
     {
         return ReadOutcome::Cancelled;
     }
@@ -758,7 +790,7 @@ fn finish_small_read(
     let limit = SMALL_FILE_THRESHOLD as usize;
     loop {
         if let Some(token) = cancellation
-            && token.is_cancelled()
+            && token.check_cancelled().is_err()
         {
             pool.lock().unwrap_or_else(|e| e.into_inner()).release(buf);
             return ReadOutcome::Cancelled;
@@ -829,7 +861,7 @@ fn read_chunk_exact_or_eof(
     let mut filled = 0usize;
     while filled < buf.len() {
         if let Some(token) = cancellation
-            && token.is_cancelled()
+            && token.check_cancelled().is_err()
         {
             return Err(None);
         }
@@ -1420,9 +1452,7 @@ pub(crate) fn create_archive_from_scan_with_pool(
                             idx: next_dispatch_idx,
                             estimated_size: entry.size,
                         };
-                        if work_tx.send(job).is_err() {
-                            return Err(ArchiveError::Cancelled);
-                        }
+                        send_job_with_control(&work_tx, job, cancellation)?;
                         in_flight_jobs += 1;
                         in_flight_bytes += est_budget;
                         next_dispatch_idx += 1;
@@ -1605,9 +1635,7 @@ pub(crate) fn create_archive_from_scan_with_pool(
                                 idx: next_dispatch_idx,
                                 estimated_size: entry.size,
                             };
-                            if work_tx.send(job).is_err() {
-                                return Err(ArchiveError::Cancelled);
-                            }
+                            send_job_with_control(&work_tx, job, cancellation)?;
                             in_flight_jobs += 1;
                             in_flight_bytes += est_budget;
                             next_dispatch_idx += 1;

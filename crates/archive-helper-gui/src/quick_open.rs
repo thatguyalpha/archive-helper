@@ -83,9 +83,14 @@ const TIMER_QO_ANIM: usize = 21;
 
 const BTN_UNZIP_RECT: D2D_RECT_F = rect(16.0, 50.0, 182.0, 146.0);
 const BTN_OPEN_WITH_RECT: D2D_RECT_F = rect(194.0, 50.0, 360.0, 146.0);
+const BTN_PAUSE_RECT: D2D_RECT_F = rect(218.0, 188.0, 244.0, 214.0);
+const BTN_CANCEL_RECT: D2D_RECT_F = rect(248.0, 188.0, 274.0, 214.0);
 const BTN_SETTINGS_RECT: D2D_RECT_F = rect(278.0, 188.0, 360.0, 214.0);
 
 const CHECKBOX_CHECK_SVG: &str = "M 2.5,7.5 L 6,11 L 13.5,3.5";
+const PAUSE_SVG: &str = "M 8,5 L 8,19 M 16,5 L 16,19";
+const PLAY_SVG: &str = "M 8,5.5 L 18.5,12 L 8,18.5 Z";
+const CANCEL_SVG: &str = "M 7,7 L 17,17 M 17,7 L 7,17";
 const GEAR_SVG: &str = "M 12,15 A 3,3 0 1 0 12,9 A 3,3 0 1 0 12,15 Z M 19.4,15 A 1.65,1.65 0 0 0 19.73,16.82 L 19.79,16.88 A 2,2 0 1 1 16.96,19.71 L 16.9,19.65 A 1.65,1.65 0 0 0 15.08,19.32 A 1.65,1.65 0 0 0 14,20.85 L 14,21 A 2,2 0 1 1 10,21 L 10,20.91 A 1.65,1.65 0 0 0 8.91,19.4 A 1.65,1.65 0 0 0 7.09,19.73 L 7.03,19.79 A 2,2 0 1 1 4.2,16.96 L 4.26,16.9 A 1.65,1.65 0 0 0 4.59,15.08 A 1.65,1.65 0 0 0 3.06,14 L 3,14 A 2,2 0 1 1 3,10 L 3.09,10 A 1.65,1.65 0 0 0 4.6,8.91 A 1.65,1.65 0 0 0 4.27,7.09 L 4.21,7.03 A 2,2 0 1 1 7.04,4.2 L 7.1,4.26 A 1.65,1.65 0 0 0 8.92,4.59 L 9,4.59 A 1.65,1.65 0 0 0 10,3.08 L 10,3 A 2,2 0 1 1 14,3 L 14,3.09 A 1.65,1.65 0 0 0 15.08,4.6 A 1.65,1.65 0 0 0 16.9,4.27 L 16.96,4.21 A 2,2 0 1 1 19.79,7.04 L 19.73,7.1 A 1.65,1.65 0 0 0 19.4,8.92 L 19.4,9 A 1.65,1.65 0 0 0 20.92,10 L 21,10 A 2,2 0 1 1 21,14 L 20.91,14 A 1.65,1.65 0 0 0 19.4,15 Z";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +102,8 @@ enum QoHit {
     ChkFast,
     ChkKeepTopDir,
     ChkKeepMtime,
+    BtnPause,
+    BtnCancel,
     BtnSettings,
     PwCancel,
     PwSubmit,
@@ -135,6 +142,7 @@ enum QoEvent {
     PasswordNeeded {
         wrong_password: bool,
     },
+    Cancelled,
     Error(String),
     CacheRefreshed {
         desired: Option<ArchiveManager>,
@@ -159,6 +167,9 @@ struct QuickOpenController {
     round_stroke: ID2D1StrokeStyle,
     geom_check: ID2D1PathGeometry,
     geom_gear: ID2D1PathGeometry,
+    geom_pause: ID2D1PathGeometry,
+    geom_play: ID2D1PathGeometry,
+    geom_cancel: ID2D1PathGeometry,
 
     fmt_title: IDWriteTextFormat,
     fmt_badge: IDWriteTextFormat,
@@ -186,6 +197,9 @@ struct QuickOpenController {
     tracking_mouse: bool,
 
     extracting: bool,
+    paused: bool,
+    cancelling: bool,
+    cancelled: bool,
     cancel_token: Option<Arc<CancellationToken>>,
     progress_ratio: f32,
     anim_ratio: f32,
@@ -476,6 +490,9 @@ impl QuickOpenController {
             icon_big,
             geom_check: build_svg_path_geometry(&d2d_factory, CHECKBOX_CHECK_SVG)?,
             geom_gear: build_svg_path_geometry(&d2d_factory, GEAR_SVG)?,
+            geom_pause: build_svg_path_geometry(&d2d_factory, PAUSE_SVG)?,
+            geom_play: build_svg_path_geometry(&d2d_factory, PLAY_SVG)?,
+            geom_cancel: build_svg_path_geometry(&d2d_factory, CANCEL_SVG)?,
             d2d_factory,
             dwrite,
             rt: None,
@@ -504,6 +521,9 @@ impl QuickOpenController {
             active: QoHit::None,
             tracking_mouse: false,
             extracting: false,
+            paused: false,
+            cancelling: false,
+            cancelled: false,
             cancel_token: None,
             progress_ratio: 0.0,
             anim_ratio: 0.0,
@@ -709,6 +729,14 @@ impl QuickOpenController {
         if !self.extracting && pt_in_rect(&BTN_UNZIP_RECT, x, y) {
             return QoHit::BtnUnzip;
         }
+        if self.extracting && !self.cancelling {
+            if pt_in_rect(&BTN_PAUSE_RECT, x, y) {
+                return QoHit::BtnPause;
+            }
+            if pt_in_rect(&BTN_CANCEL_RECT, x, y) {
+                return QoHit::BtnCancel;
+            }
+        }
         if pt_in_rect(&BTN_OPEN_WITH_RECT, x, y) {
             return QoHit::BtnOpenWith;
         }
@@ -726,7 +754,7 @@ impl QuickOpenController {
     }
 
     fn sync_anim(&mut self) {
-        let need = self.extracting || (self.progress_ratio - self.anim_ratio).abs() > 0.002;
+        let need = (self.extracting && !self.paused) || (self.progress_ratio - self.anim_ratio).abs() > 0.002;
         unsafe {
             if need && !self.anim_timer_active {
                 SetTimer(Some(self.hwnd), TIMER_QO_ANIM, 16, None);
@@ -749,6 +777,9 @@ impl QuickOpenController {
             return;
         }
         self.extracting = true;
+        self.paused = false;
+        self.cancelling = false;
+        self.cancelled = false;
         self.error_message = None;
         self.highlight_open_with = false;
         self.progress_ratio = 0.0;
@@ -806,8 +837,8 @@ impl QuickOpenController {
             let mut last_out_dir: Option<PathBuf> = None;
 
             for p in &paths {
-                if token.is_cancelled() {
-                    post(QoEvent::Error("Cancelled".to_string()));
+                if token.check_cancelled().is_err() {
+                    post(QoEvent::Cancelled);
                     return;
                 }
                 let run_attempt = |pw: Option<String>| {
@@ -860,8 +891,8 @@ impl QuickOpenController {
                         if active_password.as_deref() == Some(candidate.as_str()) {
                             continue;
                         }
-                        if token.is_cancelled() {
-                            post(QoEvent::Error("Cancelled".to_string()));
+                        if token.check_cancelled().is_err() {
+                            post(QoEvent::Cancelled);
                             return;
                         }
                         match run_attempt(Some(candidate.clone())) {
@@ -899,7 +930,7 @@ impl QuickOpenController {
                         return;
                     }
                     Err(ArchiveError::Cancelled) => {
-                        post(QoEvent::Error("Cancelled".to_string()));
+                        post(QoEvent::Cancelled);
                         return;
                     }
                     Err(e) => {
@@ -933,6 +964,22 @@ impl QuickOpenController {
         self.repaint();
     }
 
+    fn active_taskbar_state(&self, total_bytes: u64, files: usize, total_files: usize) -> TaskbarState {
+        if self.paused {
+            let val = match ratio_to_permille(self.progress_ratio) {
+                0 => PROGRESS_TOTAL,
+                v => v,
+            };
+            TaskbarState::Paused(val)
+        } else if total_bytes > 0 {
+            TaskbarState::from_ratio(self.progress_ratio)
+        } else if total_files > 0 {
+            TaskbarState::from_ratio(files as f32 / total_files as f32)
+        } else {
+            TaskbarState::Indeterminate
+        }
+    }
+
     fn drain_events(&mut self) -> QoAction {
         let mut action = QoAction::None;
         while let Ok(ev) = self.evt_rx.try_recv() {
@@ -951,17 +998,16 @@ impl QuickOpenController {
                     } else {
                         format!("{pct}%")
                     };
-                    if total_bytes > 0 {
-                        self.taskbar.set_state(TaskbarState::from_ratio(self.progress_ratio));
-                    } else if total_files > 0 {
+                    if self.extracting {
                         self.taskbar
-                            .set_state(TaskbarState::from_ratio(files as f32 / total_files as f32));
-                    } else {
-                        self.taskbar.set_state(TaskbarState::Indeterminate);
+                            .set_state(self.active_taskbar_state(total_bytes, files, total_files));
                     }
                 }
                 QoEvent::Done { open_folder } => {
                     self.extracting = false;
+                    self.paused = false;
+                    self.cancelling = false;
+                    self.cancel_token = None;
                     self.progress_ratio = 1.0;
                     self.anim_ratio = 1.0;
                     self.taskbar.set_state(TaskbarState::Normal(PROGRESS_TOTAL));
@@ -970,6 +1016,9 @@ impl QuickOpenController {
                 }
                 QoEvent::PasswordNeeded { wrong_password } => {
                     self.extracting = false;
+                    self.paused = false;
+                    self.cancelling = false;
+                    self.cancel_token = None;
                     self.progress_ratio = 0.0;
                     self.anim_ratio = 0.0;
                     self.progress_label.clear();
@@ -978,12 +1027,28 @@ impl QuickOpenController {
                     self.pw_wrong = wrong_password;
                     action = QoAction::OpenPwEdit;
                 }
+                QoEvent::Cancelled => {
+                    self.extracting = false;
+                    self.paused = false;
+                    self.cancelling = false;
+                    self.cancelled = true;
+                    self.cancel_token = None;
+                    self.progress_ratio = 0.0;
+                    self.anim_ratio = 0.0;
+                    self.progress_label.clear();
+                    self.error_message = None;
+                    self.highlight_open_with = false;
+                    self.taskbar.clear();
+                }
                 QoEvent::Error(msg) => {
                     let err_val = match ratio_to_permille(self.progress_ratio) {
                         0 => PROGRESS_TOTAL,
                         v => v,
                     };
                     self.extracting = false;
+                    self.paused = false;
+                    self.cancelling = false;
+                    self.cancel_token = None;
                     self.progress_ratio = 0.0;
                     self.anim_ratio = 0.0;
                     self.progress_label.clear();
@@ -1050,6 +1115,36 @@ impl QuickOpenController {
     fn handle_click(&mut self, hit: QoHit) -> QoAction {
         match hit {
             QoHit::BtnUnzip => self.start_extract(None, false),
+            QoHit::BtnPause => {
+                if self.extracting && !self.cancelling {
+                    if let Some(token) = &self.cancel_token {
+                        self.paused = token.toggle_pause();
+                        let val = match ratio_to_permille(self.progress_ratio) {
+                            0 => PROGRESS_TOTAL,
+                            v => v,
+                        };
+                        let next_tb = if self.paused {
+                            TaskbarState::Paused(val)
+                        } else if self.progress_ratio > 0.0 {
+                            TaskbarState::Normal(ratio_to_permille(self.progress_ratio))
+                        } else {
+                            TaskbarState::Indeterminate
+                        };
+                        self.taskbar.set_state(next_tb);
+                        self.sync_anim();
+                    }
+                }
+            }
+            QoHit::BtnCancel => {
+                if self.extracting && !self.cancelling {
+                    if let Some(token) = &self.cancel_token {
+                        token.cancel();
+                    }
+                    self.paused = false;
+                    self.cancelling = true;
+                    self.sync_anim();
+                }
+            }
             QoHit::BtnOpenWith => {
                 if let Some(ref mgr) = self.desired_manager {
                     match launch_with_manager(&mgr.exe_path, &self.paths) {
@@ -1117,7 +1212,9 @@ impl QuickOpenController {
             // Left card: unzip
             let unzip_cx = (BTN_UNZIP_RECT.left + BTN_UNZIP_RECT.right) * 0.5;
             let unzip_hov = !self.extracting && self.hover == QoHit::BtnUnzip;
-            let unzip_bg = if self.extracting {
+            let unzip_bg = if self.extracting && self.paused {
+                rgb(0x2B2214)
+            } else if self.extracting {
                 rgb(0x18251C)
             } else if self.active == QoHit::BtnUnzip {
                 rgb(0x1C1C1C)
@@ -1126,7 +1223,9 @@ impl QuickOpenController {
             } else {
                 rgb(0x202020)
             };
-            let unzip_border = if self.extracting {
+            let unzip_border = if self.extracting && self.paused {
+                rgb(0xE5A94C)
+            } else if self.extracting {
                 rgb(0x28A745)
             } else if unzip_hov {
                 rgb(0x28A745)
@@ -1152,7 +1251,12 @@ impl QuickOpenController {
                 draw_box(&rt, &brush, bar_bg, 4.0, rgb(0x2B2B2B), rgb(0x2B2B2B), 0.0);
                 let fill_w = (bar_bg.right - bar_bg.left) * self.anim_ratio.clamp(0.0, 1.0);
                 if fill_w > 1.0 {
-                    draw_box(&rt, &brush, rect(bar_bg.left, bar_bg.top, bar_bg.left + fill_w, bar_bg.bottom), 4.0, rgb(0x28A745), rgb(0x28A745), 0.0);
+                    let bar_col = if self.paused {
+                        rgb(0xE5A94C)
+                    } else {
+                        rgb(0x28A745)
+                    };
+                    draw_box(&rt, &brush, rect(bar_bg.left, bar_bg.top, bar_bg.left + fill_w, bar_bg.bottom), 4.0, bar_col, bar_col, 0.0);
                 }
             } else {
                 let size_str = format_bytes(self.total_archive_size, self.settings.use_binary_units);
@@ -1243,11 +1347,91 @@ impl QuickOpenController {
                 );
             }
 
-            // Bottom status / error + Settings button
+            // Bottom status / error + Pause/Cancel + Settings button
+            let status_max_x = if self.extracting { 210.0 } else { 270.0 };
             if let Some(ref err) = self.error_message {
-                draw_text(&rt, &brush, &self.fmt_small, err, rect(16.0, 188.0, 270.0, 214.0), rgb(0xFF6B6B));
+                draw_text(&rt, &brush, &self.fmt_small, err, rect(16.0, 188.0, status_max_x, 214.0), rgb(0xFF6B6B));
+            } else if self.cancelled {
+                draw_text(&rt, &brush, &self.fmt_small, "Cancelled", rect(16.0, 188.0, status_max_x, 214.0), rgb(0xE5A94C));
+            } else if self.extracting && self.cancelling {
+                draw_text(&rt, &brush, &self.fmt_small, "Cancelling…", rect(16.0, 188.0, status_max_x, 214.0), rgb(0xE5A94C));
+            } else if self.extracting && self.paused {
+                let lbl = if self.progress_label.is_empty() {
+                    "Paused".to_string()
+                } else {
+                    format!("Paused · {}", self.progress_label)
+                };
+                draw_text(&rt, &brush, &self.fmt_small, &lbl, rect(16.0, 188.0, status_max_x, 214.0), rgb(0xE5A94C));
             } else if !self.progress_label.is_empty() {
-                draw_text(&rt, &brush, &self.fmt_small, &self.progress_label, rect(16.0, 188.0, 270.0, 214.0), rgb(0x6EE792));
+                draw_text(&rt, &brush, &self.fmt_small, &self.progress_label, rect(16.0, 188.0, status_max_x, 214.0), rgb(0x6EE792));
+            }
+
+            if self.extracting {
+                let interactive = !self.cancelling;
+                let p_hov = interactive && self.hover == QoHit::BtnPause;
+                let p_prs = interactive && self.active == QoHit::BtnPause;
+                if self.paused {
+                    let (bg, bd, fg) = if !interactive {
+                        (rgb(0x202020), rgb(0x363636), rgba(0x888888, 0.5))
+                    } else if p_prs {
+                        (rgb(0x231C11), rgb(0xF5C878), rgb(0xF5C878))
+                    } else if p_hov {
+                        (rgb(0x3B2F1B), rgb(0xF5C878), rgb(0xFFD98A))
+                    } else {
+                        (rgb(0x2B2214), rgb(0xE5A94C), rgb(0xE5A94C))
+                    };
+                    draw_box(&rt, &brush, BTN_PAUSE_RECT, 6.0, bg, bd, 1.0);
+                    self.draw_svg_fill(
+                        &rt,
+                        &brush,
+                        &self.geom_play,
+                        (0.0, 0.0, 24.0, 24.0),
+                        rect(BTN_PAUSE_RECT.left + 8.0, BTN_PAUSE_RECT.top + 7.0, BTN_PAUSE_RECT.right - 6.0, BTN_PAUSE_RECT.bottom - 7.0),
+                        fg,
+                    );
+                } else {
+                    let (bg, bd, fg) = if !interactive {
+                        (rgb(0x202020), rgb(0x363636), rgba(0x888888, 0.5))
+                    } else if p_prs {
+                        (rgb(0x1E1E1E), rgb(0x007ACC), rgb(0xFFFFFF))
+                    } else if p_hov {
+                        (rgb(0x303030), rgb(0x555555), rgb(0xFFFFFF))
+                    } else {
+                        (rgb(0x222222), rgb(0x3A3A3A), rgb(0xCCCCCC))
+                    };
+                    draw_box(&rt, &brush, BTN_PAUSE_RECT, 6.0, bg, bd, 1.0);
+                    self.draw_svg_stroke(
+                        &rt,
+                        &brush,
+                        &self.geom_pause,
+                        (0.0, 0.0, 24.0, 24.0),
+                        rect(BTN_PAUSE_RECT.left + 6.5, BTN_PAUSE_RECT.top + 6.5, BTN_PAUSE_RECT.right - 6.5, BTN_PAUSE_RECT.bottom - 6.5),
+                        fg,
+                        2.5,
+                    );
+                }
+
+                let c_hov = interactive && self.hover == QoHit::BtnCancel;
+                let c_prs = interactive && self.active == QoHit::BtnCancel;
+                let (c_bg, c_bd, c_fg) = if !interactive {
+                    (rgb(0x202020), rgb(0x363636), rgba(0x888888, 0.5))
+                } else if c_prs {
+                    (rgb(0x2A1A1A), rgb(0xFF6B6B), rgb(0xFF8A8A))
+                } else if c_hov {
+                    (rgb(0x3A2020), rgb(0xFF6B6B), rgb(0xFF8A8A))
+                } else {
+                    (rgb(0x222222), rgb(0x3A3A3A), rgb(0xCCCCCC))
+                };
+                draw_box(&rt, &brush, BTN_CANCEL_RECT, 6.0, c_bg, c_bd, 1.0);
+                self.draw_svg_stroke(
+                    &rt,
+                    &brush,
+                    &self.geom_cancel,
+                    (0.0, 0.0, 24.0, 24.0),
+                    rect(BTN_CANCEL_RECT.left + 6.5, BTN_CANCEL_RECT.top + 6.5, BTN_CANCEL_RECT.right - 6.5, BTN_CANCEL_RECT.bottom - 6.5),
+                    c_fg,
+                    2.3,
+                );
             }
 
             let set_hov = self.hover == QoHit::BtnSettings;
@@ -1362,6 +1546,26 @@ impl QuickOpenController {
         rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: tx, M32: ty });
         brush.SetColor(&color);
         rt.DrawGeometry(geom, brush, stroke_w, Some(&self.round_stroke));
+        rt.SetTransform(&identity());
+    }
+
+    unsafe fn draw_svg_fill(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        geom: &ID2D1PathGeometry,
+        vb: (f32, f32, f32, f32),
+        target: D2D_RECT_F,
+        color: D2D1_COLOR_F,
+    ) {
+        let tw = target.right - target.left;
+        let th = target.bottom - target.top;
+        let scale = (tw / (vb.2 - vb.0)).min(th / (vb.3 - vb.1));
+        let tx = target.left + (tw - (vb.2 - vb.0) * scale) * 0.5 - vb.0 * scale;
+        let ty = target.top + (th - (vb.3 - vb.1) * scale) * 0.5 - vb.1 * scale;
+        rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: tx, M32: ty });
+        brush.SetColor(&color);
+        rt.FillGeometry(geom, brush, None);
         rt.SetTransform(&identity());
     }
 }

@@ -29,8 +29,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::svg_path::build_svg_path_geometry;
 use crate::ui_types::{
-    format_bytes, password_modal_rects, portable_modal_rects, rect, rgb, rgba,
-    single_zip_modal_rects, CheckboxId, CheckboxLayout, DragHighlight, HitTarget, UiState,
+    format_bytes, operation_control_rects, password_modal_rects, portable_modal_rects, rect, rgb,
+    rgba, single_zip_modal_rects, CheckboxId, CheckboxLayout, DragHighlight, HitTarget, UiState,
     BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT, BTN_EXIT_RECT, BTN_FOLDER_UNZIP_RECT,
     BTN_FOLDER_ZIP_RECT, BTN_SETTINGS_RECT, BTN_UNIT_MODE_RECT, BTN_UPDATE_RECT, DROP_UNZIP_RECT,
     DROP_ZIP_RECT, WINDOW_HEIGHT, WINDOW_WIDTH,
@@ -42,6 +42,10 @@ const CHECKBOX_CHECK_SVG: &str = "M 2.5,7.5 L 6,11 L 13.5,3.5";
 const BADGE_CHECK_SVG: &str = "M 0,5.3 L 4.1,9.6 L 12.0,0";
 const QUEUE_CHECK_SVG: &str = "M 5,10.2 L 8.4,13.6 L 15,7";
 const QUEUE_ERR_SVG: &str = "M 6,6 L 14,14 M 14,6 L 6,14";
+const QUEUE_CANCEL_SVG: &str = "M 6,10 L 14,10";
+const PAUSE_SVG: &str = "M 8,5 L 8,19 M 16,5 L 16,19";
+const PLAY_SVG: &str = "M 8,5.5 L 18.5,12 L 8,18.5 Z";
+const CANCEL_SVG: &str = "M 7,7 L 17,17 M 17,7 L 7,17";
 const SHIELD_SVG: &str = "M 101.62,12.55 C 123.71,4.45 150.15,6.65 169.40,20.70 C 190.26,34.18 215.41,39.67 240.01,39.97 C 239.99,60.65 240.01,81.32 240.00,102.00 C 239.15,130.70 227.12,158.16 209.60,180.59 C 187.80,208.60 158.72,230.05 128.00,247.38 C 97.08,229.94 67.82,208.32 45.98,180.04 C 28.67,157.72 16.83,130.44 16.00,101.96 C 16.00,81.29 16.01,60.63 15.99,39.96 C 37.49,39.74 59.21,35.47 78.40,25.53 C 86.33,21.52 93.11,15.42 101.62,12.55 Z";
 const THUMBTACK_ON_SVG: &str = "M160 96C160 78.3 174.3 64 192 64L448 64C465.7 64 480 78.3 480 96C480 113.7 465.7 128 448 128L418.5 128L428.8 262.1C465.9 283.3 494.6 318.5 507 361.8L510.8 375.2C513.6 384.9 511.6 395.2 505.6 403.3C499.6 411.4 490 416 480 416L160 416C150 416 140.5 411.3 134.5 403.3C128.5 395.3 126.5 384.9 129.3 375.2L133 361.8C145.4 318.5 174 283.3 211.2 262.1L221.5 128L192 128C174.3 128 160 113.7 160 96zM288 464L352 464L352 576C352 593.7 337.7 608 320 608C302.3 608 288 593.7 288 576L288 464z";
 const THUMBTACK_OFF_SVG: &str = "M73 39.1C63.6 29.7 48.4 29.7 39.1 39.1C29.8 48.5 29.7 63.7 39 73.1L567 601.1C576.4 610.5 591.6 610.5 600.9 601.1C610.2 591.7 610.3 576.5 600.9 567.2L449.8 416L480 416C490 416 499.5 411.3 505.5 403.3C511.5 395.3 513.5 384.9 510.7 375.2L507 361.8C494.6 318.5 466 283.3 428.8 262.1L418.5 128L448 128C465.7 128 480 113.7 480 96C480 78.3 465.7 64 448 64L192 64C184.6 64 177.9 66.5 172.5 70.6L222.1 120.3L217.3 183.4L73 39.1zM314.2 416L181.7 283.6C159 304.1 141.9 331 133 361.9L129.2 375.3C126.4 385 128.4 395.3 134.4 403.4C140.4 411.5 150 416 160 416L314.2 416zM288 576C288 593.7 302.3 608 320 608C337.7 608 352 593.7 352 576L352 464L288 464L288 576z";
@@ -95,6 +99,10 @@ pub struct Renderer {
     geom_badge_check: ID2D1PathGeometry,
     geom_queue_check: ID2D1PathGeometry,
     geom_queue_err: ID2D1PathGeometry,
+    geom_queue_cancel: ID2D1PathGeometry,
+    geom_pause: ID2D1PathGeometry,
+    geom_play: ID2D1PathGeometry,
+    geom_cancel: ID2D1PathGeometry,
     geom_shield: ID2D1PathGeometry,
     geom_thumbtack_on: ID2D1PathGeometry,
     geom_thumbtack_off: ID2D1PathGeometry,
@@ -109,6 +117,8 @@ pub struct Renderer {
     fmt_card_label: IDWriteTextFormat,
     fmt_checkbox: IDWriteTextFormat,
     fmt_counter: IDWriteTextFormat,
+    fmt_counter_compact: IDWriteTextFormat,
+    fmt_summary_compact: IDWriteTextFormat,
     fmt_unit: IDWriteTextFormat,
     fmt_queue_empty: IDWriteTextFormat,
     fmt_queue_name: IDWriteTextFormat,
@@ -173,6 +183,22 @@ impl Renderer {
                 &ui_family,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 18.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_counter_compact = make_text_format(
+                &dwrite_factory,
+                &ui_family,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                13.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_summary_compact = make_text_format(
+                &dwrite_factory,
+                &ui_family,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
@@ -268,6 +294,8 @@ impl Renderer {
             )?;
             fmt_queue_name.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             fmt_queue_stats.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            fmt_counter_compact.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            fmt_summary_compact.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             fmt_modal_subtext.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
 
             let mut renderer = Self {
@@ -277,6 +305,10 @@ impl Renderer {
                 geom_badge_check: build_svg_path_geometry(&d2d_factory, BADGE_CHECK_SVG)?,
                 geom_queue_check: build_svg_path_geometry(&d2d_factory, QUEUE_CHECK_SVG)?,
                 geom_queue_err: build_svg_path_geometry(&d2d_factory, QUEUE_ERR_SVG)?,
+                geom_queue_cancel: build_svg_path_geometry(&d2d_factory, QUEUE_CANCEL_SVG)?,
+                geom_pause: build_svg_path_geometry(&d2d_factory, PAUSE_SVG)?,
+                geom_play: build_svg_path_geometry(&d2d_factory, PLAY_SVG)?,
+                geom_cancel: build_svg_path_geometry(&d2d_factory, CANCEL_SVG)?,
                 geom_shield: build_svg_path_geometry(&d2d_factory, SHIELD_SVG)?,
                 geom_thumbtack_on: build_svg_path_geometry(&d2d_factory, THUMBTACK_ON_SVG)?,
                 geom_thumbtack_off: build_svg_path_geometry(&d2d_factory, THUMBTACK_OFF_SVG)?,
@@ -302,6 +334,8 @@ impl Renderer {
                 fmt_card_label,
                 fmt_checkbox,
                 fmt_counter,
+                fmt_counter_compact,
+                fmt_summary_compact,
                 fmt_unit,
                 fmt_queue_empty,
                 fmt_queue_name,
@@ -686,7 +720,9 @@ impl Renderer {
 
         let arc_alpha = (1.0 - state.badge_alpha).clamp(0.0, 1.0);
         if arc_alpha > 0.01 {
-            let outer_color = if state.current_is_zip {
+            let outer_color = if state.is_paused {
+                rgba(0xE5A94C, arc_alpha)
+            } else if state.current_is_zip {
                 rgba(0x007ACC, arc_alpha)
             } else {
                 rgba(0x28A745, arc_alpha)
@@ -732,47 +768,129 @@ impl Renderer {
         }
 
         // Counter & summary text
-        let mut text_x = 74.0;
-        let max_text_right = if state.update_button_visible() {
-            380.0
-        } else {
-            422.0
-        };
-        if !state.counter_text.is_empty() {
-            let w = self.measure_text_width(&self.fmt_counter, &state.counter_text);
-            let r = rect(text_x, 260.0, (text_x + w + 2.0).min(max_text_right), 296.0);
-            draw_text_rect(rt, brush, &self.fmt_counter, &state.counter_text, r, rgb(0x61AFEF));
-            text_x += w + 10.0;
-        }
-        if state.show_summary && text_x < max_text_right {
-            if !state.summary_bytes_text.is_empty() {
-                let w = self.measure_text_width(&self.fmt_counter, &state.summary_bytes_text);
-                let r = rect(text_x, 260.0, (text_x + w + 2.0).min(max_text_right), 296.0);
+        let update_visible = state.update_button_visible();
+        if state.is_operation_running {
+            let (pause_rect, cancel_rect) = operation_control_rects(update_visible);
+            let max_text_right = pause_rect.left - 8.0;
+            let mut top_x = 74.0;
+            if !state.counter_text.is_empty() {
+                let w = self.measure_text_width(&self.fmt_counter_compact, &state.counter_text);
+                let col = if state.is_paused || state.is_cancelling {
+                    rgb(0xE5A94C)
+                } else {
+                    rgb(0x61AFEF)
+                };
                 draw_text_rect(
                     rt,
                     brush,
-                    &self.fmt_counter,
+                    &self.fmt_counter_compact,
+                    &state.counter_text,
+                    rect(top_x, 260.0, (top_x + w + 2.0).min(max_text_right), 278.0),
+                    col,
+                );
+                top_x += w + 8.0;
+            }
+            if state.show_summary && !state.summary_bytes_text.is_empty() && top_x < max_text_right {
+                draw_text_rect(
+                    rt,
+                    brush,
+                    &self.fmt_counter_compact,
                     &state.summary_bytes_text,
-                    r,
+                    rect(top_x, 260.0, max_text_right, 278.0),
                     rgb(0x61AFEF),
                 );
-                text_x += w + 6.0;
             }
-            if !state.summary_files_text.is_empty() && text_x < max_text_right {
-                let r = rect(text_x, 260.0, max_text_right, 296.0);
+
+            let mut bot_x = 74.0;
+            let status_prefix = if state.is_cancelling {
+                Some("Cancelling…")
+            } else if state.is_paused {
+                Some("Paused")
+            } else {
+                None
+            };
+            if let Some(label) = status_prefix {
+                let w = self.measure_text_width(&self.fmt_summary_compact, label);
                 draw_text_rect(
                     rt,
                     brush,
-                    &self.fmt_counter,
+                    &self.fmt_summary_compact,
+                    label,
+                    rect(bot_x, 278.0, (bot_x + w + 2.0).min(max_text_right), 296.0),
+                    rgb(0xE5A94C),
+                );
+                bot_x += w + 6.0;
+                if state.show_summary && !state.summary_files_text.is_empty() && bot_x < max_text_right {
+                    let sep = "·";
+                    let sw = self.measure_text_width(&self.fmt_summary_compact, sep);
+                    draw_text_rect(
+                        rt,
+                        brush,
+                        &self.fmt_summary_compact,
+                        sep,
+                        rect(bot_x, 278.0, (bot_x + sw + 2.0).min(max_text_right), 296.0),
+                        rgb(0x777777),
+                    );
+                    bot_x += sw + 6.0;
+                }
+            }
+            if state.show_summary && !state.summary_files_text.is_empty() && bot_x < max_text_right {
+                draw_text_rect(
+                    rt,
+                    brush,
+                    &self.fmt_summary_compact,
                     &state.summary_files_text,
-                    r,
+                    rect(bot_x, 278.0, max_text_right, 296.0),
                     rgb(0xC084FC),
                 );
+            }
+
+            self.draw_pause_button(rt, brush, state, pause_rect);
+            self.draw_cancel_button(rt, brush, state, cancel_rect);
+        } else {
+            let mut text_x = 74.0;
+            let max_text_right = if update_visible { 380.0 } else { 422.0 };
+            if !state.counter_text.is_empty() {
+                let w = self.measure_text_width(&self.fmt_counter, &state.counter_text);
+                let r = rect(text_x, 260.0, (text_x + w + 2.0).min(max_text_right), 296.0);
+                let col = if state.counter_text.starts_with("Cancelled") {
+                    rgb(0xE5A94C)
+                } else {
+                    rgb(0x61AFEF)
+                };
+                draw_text_rect(rt, brush, &self.fmt_counter, &state.counter_text, r, col);
+                text_x += w + 10.0;
+            }
+            if state.show_summary && text_x < max_text_right {
+                if !state.summary_bytes_text.is_empty() {
+                    let w = self.measure_text_width(&self.fmt_counter, &state.summary_bytes_text);
+                    let r = rect(text_x, 260.0, (text_x + w + 2.0).min(max_text_right), 296.0);
+                    draw_text_rect(
+                        rt,
+                        brush,
+                        &self.fmt_counter,
+                        &state.summary_bytes_text,
+                        r,
+                        rgb(0x61AFEF),
+                    );
+                    text_x += w + 6.0;
+                }
+                if !state.summary_files_text.is_empty() && text_x < max_text_right {
+                    let r = rect(text_x, 260.0, max_text_right, 296.0);
+                    draw_text_rect(
+                        rt,
+                        brush,
+                        &self.fmt_counter,
+                        &state.summary_files_text,
+                        r,
+                        rgb(0xC084FC),
+                    );
+                }
             }
         }
 
         // Utility buttons
-        if state.update_button_visible() {
+        if update_visible {
             self.draw_update_button(rt, brush, state);
         }
         self.draw_settings_button(rt, brush, state);
@@ -802,6 +920,89 @@ impl Renderer {
         };
         draw_rounded_box(rt, brush, r, 7.0, bg, border, 1.0);
         hovered
+    }
+
+    unsafe fn draw_pause_button(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &UiState,
+        r: D2D_RECT_F,
+    ) {
+        let interactive = !state.is_cancelling;
+        if state.is_paused {
+            let hovered = interactive && state.hover_target == HitTarget::BtnPause;
+            let pressed = interactive && state.active_target == HitTarget::BtnPause;
+            let (bg, border, fg) = if !interactive {
+                (rgb(0x202020), rgb(0x363636), rgba(0x888888, 0.5))
+            } else if pressed {
+                (rgb(0x231C11), rgb(0xF5C878), rgb(0xF5C878))
+            } else if hovered {
+                (rgb(0x3B2F1B), rgb(0xF5C878), rgb(0xFFD98A))
+            } else {
+                (rgb(0x2B2214), rgb(0xE5A94C), rgb(0xE5A94C))
+            };
+            draw_rounded_box(rt, brush, r, 7.0, bg, border, 1.0);
+            self.draw_svg_fill(
+                rt,
+                brush,
+                &self.geom_play,
+                (0.0, 0.0, 24.0, 24.0),
+                centered_box(r, 15.0, 15.0, 1.0, 0.0),
+                fg,
+            );
+        } else {
+            let hovered = self.draw_utility_bg(rt, brush, state, HitTarget::BtnPause, r, interactive);
+            let fg = if !interactive {
+                rgba(0x888888, 0.5)
+            } else if hovered {
+                rgb(0xFFFFFF)
+            } else {
+                rgb(0xDDDDDD)
+            };
+            self.draw_svg_stroke(
+                rt,
+                brush,
+                &self.geom_pause,
+                (0.0, 0.0, 24.0, 24.0),
+                centered_box(r, 16.0, 16.0, 0.0, 0.0),
+                fg,
+                2.5,
+                &self.round_stroke,
+            );
+        }
+    }
+
+    unsafe fn draw_cancel_button(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &UiState,
+        r: D2D_RECT_F,
+    ) {
+        let interactive = !state.is_cancelling;
+        let hovered = interactive && state.hover_target == HitTarget::BtnCancel;
+        let pressed = interactive && state.active_target == HitTarget::BtnCancel;
+        let (bg, border, fg) = if !interactive {
+            (rgb(0x202020), rgb(0x363636), rgba(0x888888, 0.5))
+        } else if pressed {
+            (rgb(0x2A1A1A), rgb(0xFF6B6B), rgb(0xFF8A8A))
+        } else if hovered {
+            (rgb(0x3A2020), rgb(0xFF6B6B), rgb(0xFF8A8A))
+        } else {
+            (rgb(0x262626), rgb(0x3E3E3E), rgb(0xDDDDDD))
+        };
+        draw_rounded_box(rt, brush, r, 7.0, bg, border, 1.0);
+        self.draw_svg_stroke(
+            rt,
+            brush,
+            &self.geom_cancel,
+            (0.0, 0.0, 24.0, 24.0),
+            centered_box(r, 16.0, 16.0, 0.0, 0.0),
+            fg,
+            2.3,
+            &self.round_stroke,
+        );
     }
 
     unsafe fn draw_update_button(
@@ -1148,7 +1349,9 @@ impl Renderer {
                 let rcx = ix + 10.0;
                 let rcy = iy + 12.0;
                 if item.completed {
-                    let badge_col = if item.success == Some(false) {
+                    let badge_col = if item.cancelled {
+                        rgba(0x555555, alpha)
+                    } else if item.success == Some(false) {
                         rgba(0xDC3545, alpha)
                     } else if item.is_zip {
                         rgba(0x007ACC, alpha)
@@ -1164,7 +1367,9 @@ impl Renderer {
                         },
                         brush,
                     );
-                    let icon_geom = if item.success == Some(false) {
+                    let icon_geom = if item.cancelled {
+                        &self.geom_queue_cancel
+                    } else if item.success == Some(false) {
                         &self.geom_queue_err
                     } else {
                         &self.geom_queue_check
@@ -1202,7 +1407,9 @@ impl Renderer {
                         2.0,
                         None,
                     );
-                    let outer_c = if item.is_zip {
+                    let outer_c = if state.is_paused {
+                        rgba(0xE5A94C, alpha)
+                    } else if item.is_zip {
                         rgba(0x007ACC, alpha)
                     } else {
                         rgba(0x28A745, alpha)
@@ -1221,7 +1428,7 @@ impl Renderer {
                 }
 
                 // Stats text on right
-                let (bytes_str, files_str) = if item.completed {
+                let (bytes_str, files_str) = if item.completed && !item.cancelled {
                     (
                         format_bytes(item.total_bytes, state.settings.use_binary_units),
                         format!("({})", item.total_files),
