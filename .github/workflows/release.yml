@@ -62,8 +62,11 @@ jobs:
             throw "Invalid version '$raw'. Expected semver like 0.5.3 or v0.5.3."
           }
 
-          git rev-parse -q --verify "refs/tags/v$version" | Out-Null
-          if ($LASTEXITCODE -eq 0) {
+          $existingTag = git tag --list -- "v$version"
+          if ($LASTEXITCODE -ne 0) {
+            throw "git tag lookup failed with exit code $LASTEXITCODE."
+          }
+          if ($existingTag) {
             throw "Tag v$version already exists."
           }
 
