@@ -176,6 +176,7 @@ jobs:
           $version = '${{ steps.version.outputs.version }}'
 
           cargo build --release -p archive-helper-gui
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
           $nsisDir = Join-Path (Resolve-Path 'target/release').Path 'bundle\nsis'
           New-Item -ItemType Directory -Force -Path $nsisDir | Out-Null
