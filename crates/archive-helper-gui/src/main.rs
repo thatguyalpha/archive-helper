@@ -10,6 +10,7 @@ mod quick_open;
 mod render;
 mod settings;
 mod svg_path;
+mod taskbar;
 mod ui_types;
 mod updater;
 
@@ -64,6 +65,7 @@ use batch::{
 use drop_target::NativeDropTarget;
 use render::Renderer;
 use settings::AppSettings;
+use taskbar::{TaskbarProgress, TaskbarState, PROGRESS_TOTAL};
 use ui_types::{
     format_bytes, portable_modal_rects, pt_in_rect, single_zip_modal_rects, DragHighlight,
     HitTarget, QueueItemState, UiState, BTN_ADMIN_RECT, BTN_ALWAYS_ON_TOP_RECT, BTN_EXIT_RECT,
@@ -104,6 +106,7 @@ struct AppController {
     tracking_mouse: bool,
     active_right_target: HitTarget,
     anim_timer_active: bool,
+    taskbar: TaskbarProgress,
     icon_small: Option<HICON>,
     icon_big: Option<HICON>,
 }
@@ -424,6 +427,7 @@ impl AppController {
         };
         self.rebuild_queue_index();
         self.reset_progress(true);
+        self.taskbar.set_state(TaskbarState::Indeterminate);
 
         let token = Arc::new(CancellationToken::new());
         self.cancel_token = Some(token.clone());
@@ -474,6 +478,7 @@ impl AppController {
             .collect();
         self.rebuild_queue_index();
         self.reset_progress(false);
+        self.taskbar.set_state(TaskbarState::Indeterminate);
 
         let token = Arc::new(CancellationToken::new());
         self.cancel_token = Some(token.clone());
@@ -565,7 +570,24 @@ impl AppController {
             String::new()
         };
         self.state.show_summary = true;
+        if self.state.is_operation_running {
+            self.taskbar.set_state(self.compute_running_taskbar_state());
+        }
         self.trigger_auto_scroll(false);
+    }
+
+    fn compute_running_taskbar_state(&self) -> TaskbarState {
+        let has_bytes =
+            self.state.grand_total_bytes > 0 || self.state.last_progress_total_bytes > 0;
+        let has_files =
+            self.state.grand_total_files > 0 || self.state.last_progress_total_files > 0;
+        if has_bytes {
+            TaskbarState::from_ratio(self.state.target_byte_ratio)
+        } else if has_files {
+            TaskbarState::from_ratio(self.state.target_file_ratio)
+        } else {
+            TaskbarState::Indeterminate
+        }
     }
 
     fn trigger_auto_scroll(&mut self, force_teleport: bool) {
@@ -633,6 +655,7 @@ impl AppController {
                         .collect();
                     self.rebuild_queue_index();
                     self.reset_progress(p.is_zip);
+                    self.taskbar.set_state(self.compute_running_taskbar_state());
                     self.trigger_auto_scroll(true);
                     let is_binary = self.state.settings.use_binary_units;
                     self.state.counter_text = format!("0/{}", p.total_items);
@@ -742,6 +765,7 @@ impl AppController {
                         self.state.anim_file_ratio = 1.0;
                         self.state.badge_visible = true;
                         self.state.badge_hide_at = Some(Instant::now() + Duration::from_millis(3500));
+                        self.taskbar.set_state(TaskbarState::Normal(PROGRESS_TOTAL));
                         unsafe {
                             SetTimer(Some(self.hwnd), TIMER_BADGE_HIDE, 3500, None);
                         }
@@ -779,6 +803,11 @@ impl AppController {
                             }
                         }
                         self.state.counter_text = "Error".to_string();
+                        let err_val = match self.compute_running_taskbar_state() {
+                            TaskbarState::Normal(p) if p > 0 => p,
+                            _ => PROGRESS_TOTAL,
+                        };
+                        self.taskbar.set_state(TaskbarState::Error(err_val));
                         if let Some(err) = res.error_message {
                             eprintln!("Operation failed: {err}");
                         }
@@ -1136,6 +1165,26 @@ unsafe fn close_edit_control(hwnd: HWND, cell: &RefCell<AppController>) {
     }
 }
 
+unsafe fn flush_taskbar(hwnd: HWND) {
+    loop {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<AppController>;
+        if ptr.is_null() {
+            break;
+        }
+        let Some(sync) = (*ptr).borrow_mut().taskbar.begin_sync() else {
+            break;
+        };
+        let done = sync.run();
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<AppController>;
+        if ptr.is_null() {
+            break;
+        }
+        if !(*ptr).borrow_mut().taskbar.finish_sync(done) {
+            break;
+        }
+    }
+}
+
 unsafe fn run_pending_action(hwnd: HWND, cell: &RefCell<AppController>, action: PendingUiAction) {
     match action {
         PendingUiAction::OpenEdit(text) => open_edit_control(hwnd, cell, &text),
@@ -1411,6 +1460,7 @@ unsafe extern "system" fn wnd_proc(
                 ctrl.request_repaint();
                 action
             };
+            flush_taskbar(hwnd);
             if let Some(action) = pending {
                 run_pending_action(hwnd, cell, action);
             }
@@ -1492,35 +1542,44 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_TIMER => {
-            let mut ctrl = cell.borrow_mut();
-            match wparam.0 {
-                TIMER_ANIM => ctrl.tick_animations(),
-                TIMER_BADGE_HIDE => {
-                    let _ = KillTimer(Some(hwnd), TIMER_BADGE_HIDE);
-                    if !ctrl.state.is_operation_running {
-                        ctrl.state.badge_visible = false;
-                        ctrl.state.target_byte_ratio = 0.0;
-                        ctrl.state.target_file_ratio = 0.0;
-                        ctrl.state.anim_byte_ratio = 0.0;
-                        ctrl.state.anim_file_ratio = 0.0;
-                        ctrl.sync_anim_timer();
-                        ctrl.request_repaint();
+            let mut sync_taskbar = false;
+            {
+                let mut ctrl = cell.borrow_mut();
+                match wparam.0 {
+                    TIMER_ANIM => ctrl.tick_animations(),
+                    TIMER_BADGE_HIDE => {
+                        let _ = KillTimer(Some(hwnd), TIMER_BADGE_HIDE);
+                        if !ctrl.state.is_operation_running {
+                            ctrl.state.badge_visible = false;
+                            ctrl.state.target_byte_ratio = 0.0;
+                            ctrl.state.target_file_ratio = 0.0;
+                            ctrl.state.anim_byte_ratio = 0.0;
+                            ctrl.state.anim_file_ratio = 0.0;
+                            ctrl.taskbar.clear();
+                            sync_taskbar = true;
+                            ctrl.sync_anim_timer();
+                            ctrl.request_repaint();
+                        }
                     }
-                }
-                TIMER_POPUP_CLOSE => {
-                    let _ = KillTimer(Some(hwnd), TIMER_POPUP_CLOSE);
-                    if !ctrl.state.popup_pinned {
-                        ctrl.state.popup_open = false;
-                        ctrl.sync_anim_timer();
-                        ctrl.request_repaint();
+                    TIMER_POPUP_CLOSE => {
+                        let _ = KillTimer(Some(hwnd), TIMER_POPUP_CLOSE);
+                        if !ctrl.state.popup_pinned {
+                            ctrl.state.popup_open = false;
+                            ctrl.sync_anim_timer();
+                            ctrl.request_repaint();
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if sync_taskbar {
+                flush_taskbar(hwnd);
             }
             return LRESULT(0);
         }
         WM_APP_EVENT => {
             let actions = cell.borrow_mut().drain_events();
+            flush_taskbar(hwnd);
             for action in actions {
                 run_pending_action(hwnd, cell, action);
             }
@@ -1528,6 +1587,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_MODAL_SUBMIT => {
             let pending = cell.borrow_mut().handle_modal_submit();
+            flush_taskbar(hwnd);
             if let Some(action) = pending {
                 run_pending_action(hwnd, cell, action);
             }
@@ -1570,7 +1630,13 @@ unsafe extern "system" fn wnd_proc(
             PostQuitMessage(0);
             return LRESULT(0);
         }
-        _ => {}
+        _ => {
+            if taskbar::is_button_created_message(msg) {
+                cell.borrow_mut().taskbar.handle_button_created_msg(msg);
+                flush_taskbar(hwnd);
+                return LRESULT(0);
+            }
+        }
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1720,6 +1786,7 @@ fn main() {
             tracking_mouse: false,
             active_right_target: HitTarget::None,
             anim_timer_active: false,
+            taskbar: TaskbarProgress::new(hwnd),
             icon_small,
             icon_big,
         }));
@@ -1847,6 +1914,7 @@ mod tests {
                 tracking_mouse: false,
                 active_right_target: HitTarget::None,
                 anim_timer_active: false,
+                taskbar: TaskbarProgress::new(hwnd),
                 icon_small: None,
                 icon_big: None,
             })));
@@ -1958,6 +2026,176 @@ mod tests {
             SendMessageW(hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(lp_unzip));
             assert!((*ptr).borrow().state.custom_zip_dest.is_none());
             assert!((*ptr).borrow().state.custom_unzip_dest.is_none());
+        }
+
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn test_main_window_taskbar_progress_transitions() {
+        use crate::batch::{BatchInitPayload, CompletedPayload, ProgressPayload, QueueItemInit};
+
+        let (hwnd, ptr, tx) = create_test_window(false, false);
+
+        unsafe {
+            assert_eq!((*ptr).borrow().taskbar.desired_state(), TaskbarState::None);
+
+            // OpInit with zero totals stays Indeterminate.
+            tx.send(AppEvent::OpInit(BatchInitPayload {
+                is_zip: true,
+                total_items: 1,
+                grand_total_bytes: 0,
+                grand_total_files: 0,
+                items: vec![QueueItemInit {
+                    id: "item_0".to_string(),
+                    name: "empty".to_string(),
+                    total_bytes: 0,
+                    total_files: 0,
+                }],
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert_eq!(
+                (*ptr).borrow().taskbar.desired_state(),
+                TaskbarState::Indeterminate
+            );
+
+            // OpInit with byte totals moves to Normal(0).
+            tx.send(AppEvent::OpInit(BatchInitPayload {
+                is_zip: true,
+                total_items: 1,
+                grand_total_bytes: 1000,
+                grand_total_files: 2,
+                items: vec![QueueItemInit {
+                    id: "item_0".to_string(),
+                    name: "demo".to_string(),
+                    total_bytes: 1000,
+                    total_files: 2,
+                }],
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert_eq!(
+                (*ptr).borrow().taskbar.desired_state(),
+                TaskbarState::Normal(0)
+            );
+
+            // OpProgress updates permille accurately.
+            tx.send(AppEvent::OpProgress(ProgressPayload {
+                id: "item_0".to_string(),
+                bytes_processed: 450,
+                total_bytes: 1000,
+                files_processed: 1,
+                total_files: 2,
+                current_item_name: Some("demo".to_string()),
+                item_index: 0,
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert_eq!(
+                (*ptr).borrow().taskbar.desired_state(),
+                TaskbarState::Normal(450)
+            );
+
+            // Success shows 100% until TIMER_BADGE_HIDE clears it.
+            tx.send(AppEvent::OpCompleted(CompletedPayload {
+                success: true,
+                is_zip: true,
+                total_bytes: 1000,
+                total_files: 2,
+                items_completed: 1,
+                total_items: 1,
+                error_message: None,
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert_eq!(
+                (*ptr).borrow().taskbar.desired_state(),
+                TaskbarState::Normal(PROGRESS_TOTAL)
+            );
+
+            SendMessageW(hwnd, WM_TIMER, Some(WPARAM(TIMER_BADGE_HIDE)), Some(LPARAM(0)));
+            assert_eq!((*ptr).borrow().taskbar.desired_state(), TaskbarState::None);
+
+            // Error at 0% shows full red Error(PROGRESS_TOTAL).
+            tx.send(AppEvent::OpInit(BatchInitPayload {
+                is_zip: false,
+                total_items: 1,
+                grand_total_bytes: 1000,
+                grand_total_files: 1,
+                items: vec![QueueItemInit {
+                    id: "item_0".to_string(),
+                    name: "bad0.zip".to_string(),
+                    total_bytes: 1000,
+                    total_files: 1,
+                }],
+            }))
+            .unwrap();
+            tx.send(AppEvent::OpCompleted(CompletedPayload {
+                success: false,
+                is_zip: false,
+                total_bytes: 0,
+                total_files: 0,
+                items_completed: 0,
+                total_items: 1,
+                error_message: Some("early boom".to_string()),
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert_eq!(
+                (*ptr).borrow().taskbar.desired_state(),
+                TaskbarState::Error(PROGRESS_TOTAL)
+            );
+
+            // Error mid-op keeps progress value.
+            tx.send(AppEvent::OpInit(BatchInitPayload {
+                is_zip: false,
+                total_items: 1,
+                grand_total_bytes: 1000,
+                grand_total_files: 1,
+                items: vec![QueueItemInit {
+                    id: "item_0".to_string(),
+                    name: "bad.zip".to_string(),
+                    total_bytes: 1000,
+                    total_files: 1,
+                }],
+            }))
+            .unwrap();
+            tx.send(AppEvent::OpProgress(ProgressPayload {
+                id: "item_0".to_string(),
+                bytes_processed: 300,
+                total_bytes: 1000,
+                files_processed: 0,
+                total_files: 1,
+                current_item_name: Some("bad.zip".to_string()),
+                item_index: 0,
+            }))
+            .unwrap();
+            tx.send(AppEvent::OpCompleted(CompletedPayload {
+                success: false,
+                is_zip: false,
+                total_bytes: 1000,
+                total_files: 1,
+                items_completed: 0,
+                total_items: 1,
+                error_message: Some("boom".to_string()),
+            }))
+            .unwrap();
+            SendMessageW(hwnd, WM_APP_EVENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert_eq!(
+                (*ptr).borrow().taskbar.desired_state(),
+                TaskbarState::Error(300)
+            );
+
+            // Next op clears Error back to Indeterminate during scan.
+            (*ptr).borrow_mut().execute_zip(vec![r"C:\Temp\folder_a".to_string()], None);
+            assert_eq!(
+                (*ptr).borrow().taskbar.desired_state(),
+                TaskbarState::Indeterminate
+            );
+            if let Some(token) = &(*ptr).borrow().cancel_token {
+                token.cancel();
+            }
         }
 
         destroy_test_window(hwnd);
