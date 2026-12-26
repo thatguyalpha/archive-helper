@@ -1,8 +1,9 @@
 use crate::error::{ArchiveError, ArchiveWarning};
 use crate::fs::{
-    normalize_extended_path, normalize_output_path, open_resilient_read, safe_delete_file,
-    strip_extended_prefix, validate_archive_name,
+    normalize_extended_path, normalize_output_path, open_resilient_read, strip_extended_prefix,
+    validate_archive_name,
 };
+use crate::multipart::{MultiVolumeReader, VolumeKind, ZipSourceReader};
 use crate::progress::{CancellationToken, OperationStage, ProgressUpdate, SharedProgress};
 use crate::zip::BufferPool;
 use rayon::prelude::*;
@@ -175,11 +176,29 @@ impl<R: Read + Seek> Seek for BufferedFileReader<R> {
     }
 }
 
-/// Inspects a zip archive's central directory and returns (total_uncompressed_bytes, total_files).
-pub fn inspect_zip(path: &Path) -> Result<(u64, usize), ArchiveError> {
-    let file = open_resilient_read(path)?;
-    let reader = BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?;
-    let zip = ZipArchive::new(reader)?;
+enum ZipSource {
+    Single(PathBuf),
+    Multi(MultiVolumeReader),
+}
+
+impl ZipSource {
+    fn open_reader(&self) -> Result<ZipSourceReader, ArchiveError> {
+        match self {
+            ZipSource::Single(path) => match open_resilient_read(path) {
+                Ok(f) => Ok(ZipSourceReader::Single(f)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(ArchiveError::SourceNotFound(path.clone()))
+                }
+                Err(e) => Err(ArchiveError::Io(e)),
+            },
+            ZipSource::Multi(reader) => Ok(ZipSourceReader::Multi(reader.clone_handle())),
+        }
+    }
+}
+
+pub(crate) fn inspect_zip_reader<R: Read + Seek>(reader: R) -> Result<(u64, usize), ArchiveError> {
+    let buffered = BufferedFileReader::new(reader, WORKER_READ_BUF_SIZE)?;
+    let zip = ZipArchive::new(buffered)?;
     let mut bytes = 0u64;
     let mut files = 0usize;
     for i in 0..zip.len() {
@@ -191,6 +210,28 @@ pub fn inspect_zip(path: &Path) -> Result<(u64, usize), ArchiveError> {
         }
     }
     Ok((bytes, files))
+}
+
+/// Inspects a zip archive's central directory (including split `.z01`/`.zip` and `.zip.001` sets)
+/// and returns `(total_uncompressed_bytes, total_files)`.
+pub fn inspect_zip(path: &Path) -> Result<(u64, usize), ArchiveError> {
+    let resolved = crate::multipart::resolve_archive(path)?;
+    if resolved.kind == Some(VolumeKind::ByteSplit) {
+        let reader = MultiVolumeReader::from_paths(&resolved.volumes)?;
+        return inspect_zip_reader(reader);
+    }
+    if let Some(prepared) = crate::multipart::prepare_split_zip(&resolved.entry_path)? {
+        return inspect_zip_reader(prepared.to_reader());
+    }
+    if resolved.kind == Some(VolumeKind::SplitZip) {
+        return Err(ArchiveError::Other(format!(
+            "'{}' is not a multi-volume ZIP matching '{}'",
+            strip_extended_prefix(&resolved.entry_path).display(),
+            strip_extended_prefix(path).display()
+        )));
+    }
+    let file = open_resilient_read(&resolved.entry_path)?;
+    inspect_zip_reader(file)
 }
 
 struct EntryDescriptor {
@@ -455,7 +496,7 @@ pub(crate) fn create_collision_safe_file(base_path: &Path) -> std::io::Result<(F
 }
 
 struct WorkerState {
-    reader: Option<BufferedFileReader<File>>,
+    reader: Option<BufferedFileReader<ZipSourceReader>>,
     staging_buf: Vec<u8>,
 }
 
@@ -469,11 +510,11 @@ impl WorkerState {
 
     fn split_mut(
         &mut self,
-        archive_path: &Path,
-    ) -> Result<(&mut BufferedFileReader<File>, &mut [u8]), ArchiveError> {
+        source: &ZipSource,
+    ) -> Result<(&mut BufferedFileReader<ZipSourceReader>, &mut [u8]), ArchiveError> {
         if self.reader.is_none() {
-            let file = open_resilient_read(archive_path)?;
-            self.reader = Some(BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?);
+            let raw = source.open_reader()?;
+            self.reader = Some(BufferedFileReader::new(raw, WORKER_READ_BUF_SIZE)?);
         }
         let reader = self.reader.as_mut().expect("reader initialized above");
         Ok((reader, &mut self.staging_buf))
@@ -481,7 +522,7 @@ impl WorkerState {
 }
 
 struct ExtractContext<'a> {
-    archive_path: &'a Path,
+    source: &'a ZipSource,
     metadata: &'a ZipArchiveMetadata,
     target_dir: &'a Path,
     keep_mtime: bool,
@@ -517,7 +558,7 @@ fn extract_stored_entry(
     }
 
     let entry = ctx.metadata.entry(desc.index)?;
-    let (reader, staging_buf) = state.split_mut(ctx.archive_path)?;
+    let (reader, staging_buf) = state.split_mut(ctx.source)?;
     let data_start = entry.get_metadata().data_start(reader)?;
     reader.seek(SeekFrom::Start(data_start))?;
 
@@ -576,7 +617,7 @@ fn extract_fallback_entry(
     out_file: &mut File,
 ) -> Result<(), ArchiveError> {
     let entry = ctx.metadata.entry(desc.index)?;
-    let (reader, staging_buf) = state.split_mut(ctx.archive_path)?;
+    let (reader, staging_buf) = state.split_mut(ctx.source)?;
     let read_opts = ZipReadOptions::new().password(ctx.password.map(str::as_bytes));
     let mut zip_file = match entry.with_reader(reader, read_opts) {
         Ok(zf) => zf,
@@ -651,7 +692,7 @@ enum ExtractPipeMsg {
 fn extract_stored_large_pipelined(
     ctx: &ExtractContext<'_>,
     desc: &EntryDescriptor,
-    reader: &mut BufferedFileReader<File>,
+    reader: &mut BufferedFileReader<ZipSourceReader>,
     out_file: &mut File,
 ) -> Result<(), ArchiveError> {
     let entry = ctx.metadata.entry(desc.index)?;
@@ -797,8 +838,8 @@ fn extract_stored_pipelined(
     writer_threads: usize,
     shared_pool: &Mutex<BufferPool>,
 ) -> Result<(), ArchiveError> {
-    let file = open_resilient_read(ctx.archive_path)?;
-    let mut reader = BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?;
+    let raw = ctx.source.open_reader()?;
+    let mut reader = BufferedFileReader::new(raw, WORKER_READ_BUF_SIZE)?;
 
     let queue_cap = (writer_threads * 4).clamp(8, 64);
     let (tx, rx) = crossbeam_channel::bounded::<StoredWriteJob<'_>>(queue_cap);
@@ -1011,7 +1052,7 @@ fn extract_one_file(
 
     let write_res = if use_stored_fast_path {
         if desc.size > STREAM_LARGE_THRESHOLD_BYTES {
-            let (reader, _) = state.split_mut(ctx.archive_path)?;
+            let (reader, _) = state.split_mut(ctx.source)?;
             extract_stored_large_pipelined(ctx, desc, reader, &mut out_file)
         } else {
             extract_stored_entry(ctx, desc, state, &mut out_file)
@@ -1089,37 +1130,95 @@ pub(crate) fn extract_archive_with_resources(
         token.check_cancelled()?;
     }
 
-    if let Some(fmt) = crate::multi_extract::detect_archive_format(&archive_path)
-        && !fmt.is_zip()
-    {
-        return crate::multi_extract::extract_non_zip_archive(
-            &archive_path,
-            fmt,
-            options,
-            cancellation,
-            progress_tx,
-            operation_id,
-        );
-    }
-
-    let file = match open_resilient_read(&archive_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ArchiveError::SourceNotFound(archive_path));
+    let resolved = crate::multipart::resolve_archive(&archive_path)?;
+    let (zip_source, volumes_to_delete, archive_stem, base_anchor) = match resolved.kind {
+        Some(VolumeKind::ByteSplit) => {
+            let Some(fmt) = resolved.inner_format else {
+                return Err(ArchiveError::Other(format!(
+                    "Unsupported split archive format for '{}'",
+                    strip_extended_prefix(&archive_path).display()
+                )));
+            };
+            if !fmt.is_zip() {
+                return crate::multi_extract::extract_non_zip_resolved(
+                    &resolved,
+                    fmt,
+                    options,
+                    cancellation,
+                    progress_tx,
+                    operation_id,
+                );
+            }
+            let multi = MultiVolumeReader::from_paths(&resolved.volumes)?;
+            (
+                ZipSource::Multi(multi),
+                resolved.volumes,
+                resolved.display_stem,
+                resolved.entry_path,
+            )
         }
-        Err(e) => return Err(ArchiveError::Io(e)),
+        Some(VolumeKind::RarPart | VolumeKind::RarOld) => {
+            return crate::multi_extract::extract_non_zip_resolved(
+                &resolved,
+                crate::multi_extract::ArchiveFormat::Rar,
+                options,
+                cancellation,
+                progress_tx,
+                operation_id,
+            );
+        }
+        Some(VolumeKind::SplitZip) => {
+            let Some(prepared) = crate::multipart::prepare_split_zip(&resolved.entry_path)? else {
+                return Err(ArchiveError::Other(format!(
+                    "'{}' is not a multi-volume ZIP matching '{}'",
+                    strip_extended_prefix(&resolved.entry_path).display(),
+                    strip_extended_prefix(&archive_path).display()
+                )));
+            };
+            (
+                ZipSource::Multi(prepared.to_reader()),
+                prepared.volumes,
+                resolved.display_stem,
+                resolved.entry_path,
+            )
+        }
+        None => {
+            if let Some(fmt) = resolved.inner_format
+                && !fmt.is_zip()
+            {
+                return crate::multi_extract::extract_non_zip_resolved(
+                    &resolved,
+                    fmt,
+                    options,
+                    cancellation,
+                    progress_tx,
+                    operation_id,
+                );
+            }
+            if let Some(prepared) = crate::multipart::prepare_split_zip(&resolved.entry_path)? {
+                (
+                    ZipSource::Multi(prepared.to_reader()),
+                    prepared.volumes,
+                    resolved.display_stem,
+                    resolved.entry_path,
+                )
+            } else {
+                (
+                    ZipSource::Single(resolved.entry_path.clone()),
+                    resolved.volumes,
+                    resolved.display_stem,
+                    resolved.entry_path,
+                )
+            }
+        }
     };
-    let zip = ZipArchive::new(BufferedFileReader::new(file, WORKER_READ_BUF_SIZE)?)?;
 
-    let raw_stem = archive_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Extracted".to_string());
-    let archive_stem = sanitize_folder_stem(&raw_stem);
+    let zip_reader = zip_source.open_reader()?;
+    let zip = ZipArchive::new(BufferedFileReader::new(zip_reader, WORKER_READ_BUF_SIZE)?)?;
 
     let raw_base_dir = match &options.destination_dir {
         Some(dir) => dir.clone(),
-        None => archive_path
+        None => base_anchor
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".")),
@@ -1230,7 +1329,7 @@ pub(crate) fn extract_archive_with_resources(
 
     if !file_descriptors.is_empty() {
         let ctx = ExtractContext {
-            archive_path: &archive_path,
+            source: &zip_source,
             metadata: &metadata,
             target_dir: &target_dir,
             keep_mtime,
@@ -1288,19 +1387,12 @@ pub(crate) fn extract_archive_with_resources(
     let final_bytes = progress.bytes_processed();
     let final_files = progress.files_processed();
 
-    let mut warnings = Vec::new();
-
-    if options.delete_original {
+    let warnings = if options.delete_original {
         progress.send_immediate(OperationStage::CleaningUp, None);
-        if let Err(e) = safe_delete_file(&archive_path, 5, Duration::from_millis(150)) {
-            let warn = ArchiveWarning::DeletionFailed {
-                path: archive_path.clone(),
-                reason: e.to_string(),
-            };
-            tracing::warn!("{}", warn);
-            warnings.push(warn);
-        }
-    }
+        crate::multipart::delete_volumes(&volumes_to_delete)
+    } else {
+        Vec::new()
+    };
 
     progress.send_immediate(OperationStage::Completed, None);
 

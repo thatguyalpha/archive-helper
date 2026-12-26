@@ -1,13 +1,14 @@
-use crate::error::{ArchiveError, ArchiveWarning};
+use crate::error::ArchiveError;
 use crate::extract::{
     ExtractResult, UnzipOptions, create_collision_safe_file, ensure_safe_dir_tree,
-    is_reparse_or_symlink, is_safe_entry_path, sanitize_folder_stem,
+    is_reparse_or_symlink, is_safe_entry_path,
 };
-use crate::fs::{normalize_extended_path, normalize_output_path, open_resilient_read, safe_delete_file, strip_extended_prefix};
+use crate::fs::{normalize_extended_path, normalize_output_path, open_resilient_read, strip_extended_prefix};
+use crate::multipart::{MultiVolumeReader, ResolvedArchive, VolumeKind, ZipSourceReader};
 use crate::progress::{CancellationToken, OperationStage, ProgressUpdate, SharedProgress};
 use std::collections::HashSet;
 use std::fs::FileTimes;
-use std::io::{BufReader, Cursor, Read, Write};
+use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -86,10 +87,14 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         }
     }
 
+    if let Some(fmt) = crate::multipart::detect_chunk_archive_format(path) {
+        return Some(fmt);
+    }
+
     detect_format_by_magic(path)
 }
 
-fn detect_format_by_magic(path: &Path) -> Option<ArchiveFormat> {
+pub(crate) fn detect_format_by_magic(path: &Path) -> Option<ArchiveFormat> {
     let mut file = open_resilient_read(path).ok()?;
     let mut header = [0u8; 512];
     let mut filled = 0usize;
@@ -140,55 +145,93 @@ pub fn is_supported_archive_path(path: &Path) -> bool {
     detect_archive_format(path).is_some()
 }
 
-/// Computes the sanitized archive stem, stripping compound extensions like `.tar.gz`.
+/// Computes the sanitized archive stem, stripping chunk and compound extensions like `.tar.gz`, `.z01`, `.zip.001`, and `.part01.rar`.
 pub fn archive_display_stem(path: &Path, fmt: ArchiveFormat) -> String {
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Extracted".to_string());
-    let lower = file_name.to_ascii_lowercase();
-    let raw = match fmt {
-        ArchiveFormat::TarGz if lower.ends_with(".tar.gz") => &file_name[..file_name.len() - 7],
-        ArchiveFormat::TarBz2 if lower.ends_with(".tar.bz2") => &file_name[..file_name.len() - 8],
-        ArchiveFormat::TarXz if lower.ends_with(".tar.xz") => &file_name[..file_name.len() - 7],
-        ArchiveFormat::TarZst if lower.ends_with(".tar.zst") => &file_name[..file_name.len() - 8],
-        ArchiveFormat::TarBz2 if lower.ends_with(".tbz2") => &file_name[..file_name.len() - 5],
-        ArchiveFormat::TarGz
-        | ArchiveFormat::TarBz2
-        | ArchiveFormat::TarXz
-        | ArchiveFormat::TarZst => path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&file_name),
-        _ => path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&file_name),
-    };
-    sanitize_folder_stem(raw)
+    crate::multipart::clean_stem_for_name(&file_name, Some(fmt))
 }
 
-fn raw_single_stream_output_name(path: &Path, fmt: ArchiveFormat) -> String {
-    let stem = archive_display_stem(path, fmt);
-    if stem.is_empty() {
-        "output".to_string()
-    } else {
-        stem
-    }
-}
-
-/// Inspects an archive of any supported format and returns `(estimated_bytes, file_count)`.
-/// For encrypted archives or compressed single-stream formats, falls back to file size and 1.
+/// Inspects an archive of any supported format (including split/multi-volume sets) and returns
+/// `(estimated_bytes, file_count)`. For encrypted archives, byte-split RAR, or compressed
+/// single-stream formats, falls back to summed volume size and 1.
 pub fn inspect_archive(path: &Path) -> Result<(u64, usize), ArchiveError> {
-    let fmt = detect_archive_format(path).unwrap_or(ArchiveFormat::Zip);
-    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let fallback_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let Ok(resolved) = crate::multipart::resolve_archive(path) else {
+        return Ok((fallback_len, 1));
+    };
+    let fmt = resolved
+        .inner_format
+        .or_else(|| detect_archive_format(&resolved.entry_path))
+        .unwrap_or(ArchiveFormat::Zip);
+    let total_vol_bytes = if resolved.volumes.is_empty() {
+        fallback_len
+    } else {
+        crate::multipart::sum_volume_sizes(&resolved.volumes)
+    };
+
+    if resolved.kind == Some(VolumeKind::ByteSplit) {
+        return match fmt {
+            ArchiveFormat::Zip => match MultiVolumeReader::from_paths(&resolved.volumes) {
+                Ok(reader) => Ok(crate::extract::inspect_zip_reader(reader).unwrap_or((total_vol_bytes, 1))),
+                Err(_) => Ok((total_vol_bytes, 1)),
+            },
+            ArchiveFormat::SevenZ => match MultiVolumeReader::from_paths(&resolved.volumes) {
+                Ok(reader) => match sevenz_rust2::ArchiveReader::new(reader, sevenz_rust2::Password::empty()) {
+                    Ok(r) => {
+                        let mut bytes = 0u64;
+                        let mut files = 0usize;
+                        for e in &r.archive().files {
+                            if !e.is_directory && !e.is_anti_item {
+                                bytes = bytes.saturating_add(e.size);
+                                files += 1;
+                            }
+                        }
+                        Ok((bytes, files.max(1)))
+                    }
+                    Err(_) => Ok((total_vol_bytes, 1)),
+                },
+                Err(_) => Ok((total_vol_bytes, 1)),
+            },
+            ArchiveFormat::Tar => match MultiVolumeReader::from_paths(&resolved.volumes) {
+                Ok(reader) => {
+                    let mut archive = tar::Archive::new(BufReader::with_capacity(256 * 1024, reader));
+                    let mut bytes = 0u64;
+                    let mut files = 0usize;
+                    if let Ok(entries) = archive.entries() {
+                        for entry in entries.flatten() {
+                            if entry.header().entry_type().is_file() {
+                                bytes = bytes.saturating_add(entry.size());
+                                files += 1;
+                            }
+                        }
+                    }
+                    Ok((bytes.max(total_vol_bytes), files.max(1)))
+                }
+                Err(_) => Ok((total_vol_bytes, 1)),
+            },
+            _ => Ok((total_vol_bytes, 1)),
+        };
+    }
+
     match fmt {
-        ArchiveFormat::Zip => match crate::extract::inspect_zip(path) {
-            Ok(v) => Ok(v),
-            Err(_) => Ok((file_len, 1)),
+        ArchiveFormat::Zip => match crate::multipart::prepare_split_zip(&resolved.entry_path) {
+            Ok(Some(prepared)) => {
+                let split_bytes = crate::multipart::sum_volume_sizes(&prepared.volumes);
+                Ok(crate::extract::inspect_zip_reader(prepared.to_reader())
+                    .unwrap_or((split_bytes.max(fallback_len), 1)))
+            }
+            Ok(None) if resolved.kind == Some(VolumeKind::SplitZip) => Ok((fallback_len, 1)),
+            Ok(None) => match open_resilient_read(&resolved.entry_path) {
+                Ok(f) => Ok(crate::extract::inspect_zip_reader(f).unwrap_or((total_vol_bytes, 1))),
+                Err(_) => Ok((total_vol_bytes, 1)),
+            },
+            Err(_) => Ok((total_vol_bytes, 1)),
         },
         ArchiveFormat::SevenZ => {
-            let norm = normalize_extended_path(path);
+            let norm = normalize_extended_path(&resolved.entry_path);
             let reader =
                 sevenz_rust2::ArchiveReader::open(&norm, sevenz_rust2::Password::empty());
             match reader {
@@ -203,11 +246,11 @@ pub fn inspect_archive(path: &Path) -> Result<(u64, usize), ArchiveError> {
                     }
                     Ok((bytes, files.max(1)))
                 }
-                Err(_) => Ok((file_len, 1)),
+                Err(_) => Ok((total_vol_bytes, 1)),
             }
         }
         ArchiveFormat::Rar => {
-            let open_path = rar_compatible_path(path);
+            let open_path = rar_compatible_path(&resolved.entry_path);
             let archive = unrar::Archive::new(&open_path).open_for_listing();
             match archive {
                 Ok(mut list) => {
@@ -226,11 +269,11 @@ pub fn inspect_archive(path: &Path) -> Result<(u64, usize), ArchiveError> {
                     }
                     Ok((bytes, files.max(1)))
                 }
-                Err(_) => Ok((file_len, 1)),
+                Err(_) => Ok((total_vol_bytes, 1)),
             }
         }
         ArchiveFormat::Tar => {
-            let file = open_resilient_read(path)?;
+            let file = open_resilient_read(&resolved.entry_path)?;
             let mut archive = tar::Archive::new(BufReader::with_capacity(256 * 1024, file));
             let mut bytes = 0u64;
             let mut files = 0usize;
@@ -242,7 +285,7 @@ pub fn inspect_archive(path: &Path) -> Result<(u64, usize), ArchiveError> {
                     }
                 }
             }
-            Ok((bytes.max(file_len), files.max(1)))
+            Ok((bytes.max(total_vol_bytes), files.max(1)))
         }
         ArchiveFormat::TarGz
         | ArchiveFormat::TarBz2
@@ -251,7 +294,7 @@ pub fn inspect_archive(path: &Path) -> Result<(u64, usize), ArchiveError> {
         | ArchiveFormat::Gz
         | ArchiveFormat::Bz2
         | ArchiveFormat::Xz
-        | ArchiveFormat::Zst => Ok((file_len, 1)),
+        | ArchiveFormat::Zst => Ok((total_vol_bytes, 1)),
     }
 }
 
@@ -368,8 +411,9 @@ fn ensure_parent_dir_safe(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_extraction(
-    archive_path: &Path,
+    volumes: &[PathBuf],
     target_dir: &Path,
     options: &UnzipOptions,
     progress: &SharedProgress,
@@ -378,18 +422,12 @@ fn finish_extraction(
     total_files: usize,
     start_time: Instant,
 ) -> ExtractResult {
-    let mut warnings = Vec::new();
-    if options.delete_original {
+    let warnings = if options.delete_original {
         progress.send_immediate(OperationStage::CleaningUp, None);
-        if let Err(e) = safe_delete_file(archive_path, 5, Duration::from_millis(150)) {
-            let warn = ArchiveWarning::DeletionFailed {
-                path: archive_path.to_path_buf(),
-                reason: e.to_string(),
-            };
-            tracing::warn!("{}", warn);
-            warnings.push(warn);
-        }
-    }
+        crate::multipart::delete_volumes(volumes)
+    } else {
+        Vec::new()
+    };
     progress.send_immediate(OperationStage::Completed, None);
     ExtractResult {
         output_dir: strip_extended_prefix(target_dir),
@@ -434,8 +472,20 @@ fn copy_with_progress<R: Read + ?Sized>(
     Ok(written)
 }
 
-pub(crate) fn extract_non_zip_archive(
-    archive_path: &Path,
+fn open_non_zip_reader(resolved: &ResolvedArchive) -> Result<ZipSourceReader, ArchiveError> {
+    if resolved.kind == Some(VolumeKind::ByteSplit) {
+        let multi = MultiVolumeReader::from_paths(&resolved.volumes)
+            .map_err(map_not_found(&resolved.entry_path))?;
+        Ok(ZipSourceReader::Multi(multi))
+    } else {
+        let file = open_resilient_read(&resolved.entry_path)
+            .map_err(map_not_found(&resolved.entry_path))?;
+        Ok(ZipSourceReader::Single(file))
+    }
+}
+
+pub(crate) fn extract_non_zip_resolved(
+    resolved: &ResolvedArchive,
     fmt: ArchiveFormat,
     options: &UnzipOptions,
     cancellation: Option<&CancellationToken>,
@@ -448,55 +498,56 @@ pub(crate) fn extract_non_zip_archive(
             "Internal error: ZIP dispatched to non-ZIP extractor".into(),
         )),
         ArchiveFormat::SevenZ => {
-            extract_7z(archive_path, fmt, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            extract_7z(resolved, raw, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::Rar => {
-            extract_rar(archive_path, fmt, options, cancellation, progress_tx, operation_id)
+            extract_rar(resolved, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::Tar => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let reader = BufReader::with_capacity(STREAM_BUF_SIZE, file);
-            extract_tar_reader(archive_path, fmt, reader, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let reader = BufReader::with_capacity(STREAM_BUF_SIZE, raw);
+            extract_tar_reader(resolved, reader, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::TarGz => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let dec = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, file));
-            extract_tar_reader(archive_path, fmt, dec, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let dec = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, raw));
+            extract_tar_reader(resolved, dec, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::TarBz2 => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let dec = bzip2::read::MultiBzDecoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, file));
-            extract_tar_reader(archive_path, fmt, dec, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let dec = bzip2::read::MultiBzDecoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, raw));
+            extract_tar_reader(resolved, dec, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::TarXz => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let dec = xz2::read::XzDecoder::new_multi_decoder(BufReader::with_capacity(STREAM_BUF_SIZE, file));
-            extract_tar_reader(archive_path, fmt, dec, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let dec = xz2::read::XzDecoder::new_multi_decoder(BufReader::with_capacity(STREAM_BUF_SIZE, raw));
+            extract_tar_reader(resolved, dec, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::TarZst => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, file))?;
-            extract_tar_reader(archive_path, fmt, dec, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, raw))?;
+            extract_tar_reader(resolved, dec, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::Gz => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let dec = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, file));
-            extract_maybe_tar_stream(archive_path, fmt, dec, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let dec = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, raw));
+            extract_maybe_tar_stream(resolved, fmt, dec, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::Bz2 => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let dec = bzip2::read::MultiBzDecoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, file));
-            extract_maybe_tar_stream(archive_path, fmt, dec, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let dec = bzip2::read::MultiBzDecoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, raw));
+            extract_maybe_tar_stream(resolved, fmt, dec, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::Xz => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let dec = xz2::read::XzDecoder::new_multi_decoder(BufReader::with_capacity(STREAM_BUF_SIZE, file));
-            extract_maybe_tar_stream(archive_path, fmt, dec, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let dec = xz2::read::XzDecoder::new_multi_decoder(BufReader::with_capacity(STREAM_BUF_SIZE, raw));
+            extract_maybe_tar_stream(resolved, fmt, dec, options, cancellation, progress_tx, operation_id)
         }
         ArchiveFormat::Zst => {
-            let file = open_resilient_read(archive_path).map_err(map_not_found(archive_path))?;
-            let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, file))?;
-            extract_maybe_tar_stream(archive_path, fmt, dec, options, cancellation, progress_tx, operation_id)
+            let raw = open_non_zip_reader(resolved)?;
+            let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(STREAM_BUF_SIZE, raw))?;
+            extract_maybe_tar_stream(resolved, fmt, dec, options, cancellation, progress_tx, operation_id)
         }
     }
 }
@@ -512,8 +563,8 @@ fn map_not_found(path: &Path) -> impl FnOnce(std::io::Error) -> ArchiveError + '
 }
 
 fn extract_maybe_tar_stream<R: Read>(
-    archive_path: &Path,
-    fmt: ArchiveFormat,
+    resolved: &ResolvedArchive,
+    _fmt: ArchiveFormat,
     mut decoder: R,
     options: &UnzipOptions,
     cancellation: Option<&CancellationToken>,
@@ -534,15 +585,14 @@ fn extract_maybe_tar_stream<R: Read>(
         && &head[TAR_MAGIC_OFFSET..TAR_MAGIC_OFFSET + TAR_MAGIC.len()] == TAR_MAGIC;
     let chained = Cursor::new(head[..filled].to_vec()).chain(decoder);
     if is_tar {
-        extract_tar_reader(archive_path, fmt, chained, options, cancellation, progress_tx, operation_id)
+        extract_tar_reader(resolved, chained, options, cancellation, progress_tx, operation_id)
     } else {
-        extract_single_stream(archive_path, fmt, chained, options, cancellation, progress_tx, operation_id)
+        extract_single_stream(resolved, chained, options, cancellation, progress_tx, operation_id)
     }
 }
 
 fn extract_single_stream<R: Read>(
-    archive_path: &Path,
-    fmt: ArchiveFormat,
+    resolved: &ResolvedArchive,
     mut reader: R,
     options: &UnzipOptions,
     cancellation: Option<&CancellationToken>,
@@ -550,13 +600,17 @@ fn extract_single_stream<R: Read>(
     operation_id: Option<&str>,
 ) -> Result<ExtractResult, ArchiveError> {
     let start_time = Instant::now();
-    let stem = archive_display_stem(archive_path, fmt);
-    let (_base_dir, target_dir) = prepare_target_dirs(archive_path, &stem, options)?;
-    let out_name = raw_single_stream_output_name(archive_path, fmt);
+    let stem = resolved.display_stem.clone();
+    let (_base_dir, target_dir) = prepare_target_dirs(&resolved.entry_path, &stem, options)?;
+    let out_name = if stem.is_empty() {
+        "output".to_string()
+    } else {
+        stem.clone()
+    };
     let out_base = target_dir.join(&out_name);
     let (mut out_file, out_path) = create_collision_safe_file(&out_base)?;
 
-    let est_size = std::fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+    let est_size = crate::multipart::sum_volume_sizes(&resolved.volumes);
     let op_id = operation_id
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("unzip-{}", fastrand::u64(..)));
@@ -574,7 +628,7 @@ fn extract_single_stream<R: Read>(
         }
     };
     if options.keep_mtime
-        && let Ok(meta) = std::fs::metadata(archive_path)
+        && let Ok(meta) = std::fs::metadata(&resolved.entry_path)
         && let Ok(mtime) = meta.modified()
     {
         let _ = out_file.set_times(FileTimes::new().set_modified(mtime));
@@ -583,7 +637,7 @@ fn extract_single_stream<R: Read>(
     progress.inc_files_and_report_lazy(OperationStage::Extracting, || Some(out_name));
 
     Ok(finish_extraction(
-        archive_path,
+        &resolved.volumes,
         &target_dir,
         options,
         &progress,
@@ -595,8 +649,7 @@ fn extract_single_stream<R: Read>(
 }
 
 fn extract_tar_reader<R: Read>(
-    archive_path: &Path,
-    fmt: ArchiveFormat,
+    resolved: &ResolvedArchive,
     reader: R,
     options: &UnzipOptions,
     cancellation: Option<&CancellationToken>,
@@ -604,10 +657,10 @@ fn extract_tar_reader<R: Read>(
     operation_id: Option<&str>,
 ) -> Result<ExtractResult, ArchiveError> {
     let start_time = Instant::now();
-    let stem = archive_display_stem(archive_path, fmt);
-    let (_base_dir, target_dir) = prepare_target_dirs(archive_path, &stem, options)?;
+    let stem = resolved.display_stem.clone();
+    let (_base_dir, target_dir) = prepare_target_dirs(&resolved.entry_path, &stem, options)?;
 
-    let est_size = std::fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+    let est_size = crate::multipart::sum_volume_sizes(&resolved.volumes);
     let op_id = operation_id
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("unzip-{}", fastrand::u64(..)));
@@ -684,7 +737,7 @@ fn extract_tar_reader<R: Read>(
     }
 
     Ok(finish_extraction(
-        archive_path,
+        &resolved.volumes,
         &target_dir,
         options,
         &progress,
@@ -695,16 +748,15 @@ fn extract_tar_reader<R: Read>(
     ))
 }
 
-fn extract_7z(
-    archive_path: &Path,
-    fmt: ArchiveFormat,
+fn extract_7z<R: Read + Seek>(
+    resolved: &ResolvedArchive,
+    source_reader: R,
     options: &UnzipOptions,
     cancellation: Option<&CancellationToken>,
     progress_tx: Option<crossbeam_channel::Sender<ProgressUpdate>>,
     operation_id: Option<&str>,
 ) -> Result<ExtractResult, ArchiveError> {
     let start_time = Instant::now();
-    let norm = normalize_extended_path(archive_path);
     let has_password = options.password.as_ref().is_some_and(|p| !p.is_empty());
     let pw = options
         .password
@@ -712,8 +764,7 @@ fn extract_7z(
         .map(sevenz_rust2::Password::from)
         .unwrap_or_else(sevenz_rust2::Password::empty);
 
-    let file = open_resilient_read(&norm).map_err(map_not_found(archive_path))?;
-    let mut reader = sevenz_rust2::ArchiveReader::new(file, pw).map_err(|e| match e {
+    let mut reader = sevenz_rust2::ArchiveReader::new(source_reader, pw).map_err(|e| match e {
         sevenz_rust2::Error::PasswordRequired => ArchiveError::PasswordRequired,
         sevenz_rust2::Error::MaybeBadPassword(_) => {
             if has_password {
@@ -742,8 +793,8 @@ fn extract_7z(
         }
     }
 
-    let stem = archive_display_stem(archive_path, fmt);
-    let (_base_dir, target_dir) = prepare_target_dirs(archive_path, &stem, options)?;
+    let stem = resolved.display_stem.clone();
+    let (_base_dir, target_dir) = prepare_target_dirs(&resolved.entry_path, &stem, options)?;
     if !safe_dirs.is_empty() {
         let dir_refs: Vec<&Path> = safe_dirs.iter().map(PathBuf::as_path).collect();
         ensure_safe_dir_tree(&target_dir, &dir_refs)?;
@@ -831,9 +882,10 @@ fn extract_7z(
             other => ArchiveError::Other(format!("7z error: {other}")),
         });
     }
+    drop(reader);
 
     Ok(finish_extraction(
-        archive_path,
+        &resolved.volumes,
         &target_dir,
         options,
         &progress,
@@ -882,15 +934,27 @@ fn map_unrar_error(err: unrar::error::UnrarError, has_password: bool) -> Archive
 }
 
 fn extract_rar(
-    archive_path: &Path,
-    fmt: ArchiveFormat,
+    resolved: &ResolvedArchive,
     options: &UnzipOptions,
     cancellation: Option<&CancellationToken>,
     progress_tx: Option<crossbeam_channel::Sender<ProgressUpdate>>,
     operation_id: Option<&str>,
 ) -> Result<ExtractResult, ArchiveError> {
     let start_time = Instant::now();
-    let open_path = rar_compatible_path(archive_path);
+    let temp_guard = if resolved.kind == Some(VolumeKind::ByteSplit) && resolved.volumes.len() > 1 {
+        Some(crate::multipart::materialize_byte_split_to_temp(
+            &resolved.volumes,
+            cancellation,
+            None,
+        )?)
+    } else {
+        None
+    };
+    let effective_path = temp_guard
+        .as_ref()
+        .map(|g| g.path.as_path())
+        .unwrap_or(resolved.entry_path.as_path());
+    let open_path = rar_compatible_path(effective_path);
     let has_password = options.password.as_ref().is_some_and(|p| !p.is_empty());
 
     // Pre-scan entries to detect encryption, ZipSlip, and total bytes/files cleanly before writing.
@@ -924,8 +988,8 @@ fn extract_rar(
             .map_err(|e| map_unrar_error(e, has_password))?;
     }
 
-    let stem = archive_display_stem(archive_path, fmt);
-    let (_base_dir, target_dir) = prepare_target_dirs(archive_path, &stem, options)?;
+    let stem = resolved.display_stem.clone();
+    let (_base_dir, target_dir) = prepare_target_dirs(&resolved.entry_path, &stem, options)?;
 
     let op_id = operation_id
         .map(ToOwned::to_owned)
@@ -1010,8 +1074,12 @@ fn extract_rar(
         progress.inc_files_and_report_lazy(OperationStage::Extracting, || Some(rel_str));
     }
 
+    // Clean up any temp concatenated file before deleting source volumes.
+    // (`proc_archive` was already consumed and dropped by `read_header()` returning `None`.)
+    drop(temp_guard);
+
     Ok(finish_extraction(
-        archive_path,
+        &resolved.volumes,
         &target_dir,
         options,
         &progress,

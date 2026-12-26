@@ -249,11 +249,12 @@ fn parse_args(args: &[String]) -> Result<LaunchMode, String> {
         return Ok(LaunchMode::Bench(cfg));
     }
 
-    let archives: Vec<PathBuf> = positional
+    let raw_archives: Vec<PathBuf> = positional
         .into_iter()
         .filter(|p| p.is_file() && archive_helper_core::is_supported_archive_path(p))
         .collect();
-    if !archives.is_empty() {
+    if !raw_archives.is_empty() {
+        let archives = archive_helper_core::deduplicate_archive_paths(&raw_archives);
         return Ok(LaunchMode::QuickOpen(archives));
     }
 

@@ -673,7 +673,13 @@ pub fn start_unzip_batch(
 
     let dest_dir = destination.map(PathBuf::from);
     std::thread::spawn(move || {
-        let mut items = items;
+        let deduped = archive_helper_core::deduplicate_archive_paths(
+            &items.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        );
+        let mut items: Vec<String> = deduped
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         sort_paths_naturally(&mut items);
 
         let sample_path = dest_dir

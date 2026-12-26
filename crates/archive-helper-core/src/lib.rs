@@ -5,6 +5,7 @@ pub mod extract;
 pub mod fs;
 pub mod journal;
 pub mod multi_extract;
+pub mod multipart;
 pub mod progress;
 pub mod scanner;
 pub mod zip;
@@ -21,6 +22,11 @@ pub use extract::{
 pub use multi_extract::{
     ArchiveFormat, archive_display_stem, detect_archive_format, inspect_archive,
     is_supported_archive_path,
+};
+pub use multipart::{
+    MultiVolumeReader, PreparedSplitZip, ResolvedArchive, VolumeKind, archive_total_size,
+    canonical_archive_key, deduplicate_archive_paths, prepare_split_zip, resolve_archive,
+    resolve_archive_entry_path, sum_volume_sizes,
 };
 pub use fs::{
     filter_redundant_sources, is_same_or_child_path, normalize_extended_path, open_resilient_read,

@@ -456,10 +456,10 @@ impl QuickOpenController {
                 _ => (None, true),
             };
 
+        let paths = archive_helper_core::deduplicate_archive_paths(&paths);
         let total_archive_size: u64 = paths
             .iter()
-            .filter_map(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
+            .map(|p| archive_helper_core::archive_total_size(p))
             .sum();
 
         let (header_label, format_badge) = if paths.len() == 1 {
@@ -823,8 +823,7 @@ impl QuickOpenController {
             if grand_bytes == 0 {
                 grand_bytes = paths
                     .iter()
-                    .filter_map(|p| std::fs::metadata(p).ok())
-                    .map(|m| m.len())
+                    .map(|p| archive_helper_core::archive_total_size(p))
                     .sum();
             }
 
