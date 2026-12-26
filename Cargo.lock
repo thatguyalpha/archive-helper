@@ -70,6 +70,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "archive-helper-installer"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "rfd",
+ "sha2 0.10.9",
+ "tauri-winres",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

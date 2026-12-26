@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/archive-helper-core",
     "crates/archive-helper-gui",
+    "crates/archive-helper-installer",
 ]
 
 [profile.release]

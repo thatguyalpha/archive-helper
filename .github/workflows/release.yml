@@ -81,17 +81,17 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = $env:RELEASE_VERSION
 
-          $cargoPath = (Resolve-Path 'crates/archive-helper-gui/Cargo.toml').Path
-          $cargo = [System.IO.File]::ReadAllText($cargoPath)
-          $cargo = ([regex]'(?m)^version = "[^"]+"').Replace($cargo, "version = `"$version`"", 1)
-          [System.IO.File]::WriteAllText($cargoPath, $cargo)
+          foreach ($relPath in @(
+            'crates/archive-helper-gui/Cargo.toml',
+            'crates/archive-helper-installer/Cargo.toml'
+          )) {
+            $cargoPath = (Resolve-Path $relPath).Path
+            $cargo = [System.IO.File]::ReadAllText($cargoPath)
+            $cargo = ([regex]'(?m)^version = "[^"]+"').Replace($cargo, "version = `"$version`"", 1)
+            [System.IO.File]::WriteAllText($cargoPath, $cargo)
+          }
 
-          $nsiPath = (Resolve-Path 'crates/archive-helper-gui/installer.nsi').Path
-          $nsi = [System.IO.File]::ReadAllText($nsiPath)
-          $nsi = ([regex]'(?m)^(\s*!define VERSION )"[^"]+"').Replace($nsi, "`$1`"$version`"", 1)
-          [System.IO.File]::WriteAllText($nsiPath, $nsi)
-
-      - name: Build NSIS installer and release executable
+      - name: Build custom installer and release executable
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         shell: pwsh
@@ -99,23 +99,18 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = $env:RELEASE_VERSION
 
-          cargo build --release -p archive-helper-gui
+          cargo build --release -p archive-helper-gui -p archive-helper-installer
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
-          $nsisDir = Join-Path (Resolve-Path 'target/release').Path 'bundle\nsis'
-          New-Item -ItemType Directory -Force -Path $nsisDir | Out-Null
-          $outExe = Join-Path $nsisDir "ArchiveHelper_${version}_x64-setup.exe"
+          $bundleDir = Join-Path (Resolve-Path 'target/release').Path 'bundle'
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          $outExe = Join-Path $bundleDir "ArchiveHelper_${version}_x64-setup.exe"
+          $stubExe = (Resolve-Path 'target/release/ArchiveHelperSetup.exe').Path
+          $appExe = (Resolve-Path 'target/release/ArchiveHelper.exe').Path
 
-          $makensis = Get-Command makensis -ErrorAction SilentlyContinue
-          if (-not $makensis -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
-            choco install nsis -y --no-progress | Out-Host
-            $makensis = Get-Command makensis -ErrorAction SilentlyContinue
-          }
-          $makensisPath = if ($makensis) { $makensis.Source } else { 'C:\Program Files (x86)\NSIS\makensis.exe' }
-          if (-not (Test-Path $makensisPath)) { throw "makensis.exe not found" }
-
-          & $makensisPath "/DVERSION=$version" "/DSRC_EXE=..\..\target\release\ArchiveHelper.exe" "/DOUT_FILE=$outExe" "/DICON_PATH=icons\icon.ico" 'crates/archive-helper-gui/installer.nsi'
-          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+          $proc = Start-Process -FilePath $stubExe -ArgumentList @('--pack', "`"$appExe`"", "`"$outExe`"") -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { throw "ArchiveHelperSetup --pack failed with exit code $($proc.ExitCode)" }
+          if (-not (Test-Path $outExe)) { throw "Expected installer output not found: $outExe" }
 
       - name: Create GitHub Release and attach artifacts
         uses: softprops/action-gh-release@v2
@@ -124,7 +119,7 @@ jobs:
           name: v${{ steps.version.outputs.version }}
           body: ${{ inputs.featured_notes }}
           files: |
-            target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/*-setup.exe
             target/release/ArchiveHelper.exe
           generate_release_notes: true
 
