@@ -504,6 +504,12 @@ impl AppController {
         if paths.is_empty() {
             return;
         }
+        let paths: Vec<String> = archive_helper_core::deduplicate_archive_paths(
+            &paths.iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
         self.state.is_operation_running = true;
         self.state.is_paused = false;
         self.state.is_cancelling = false;
