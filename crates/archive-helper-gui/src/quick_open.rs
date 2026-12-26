@@ -116,6 +116,8 @@ enum QoAction {
     Close,
     OpenSettings,
     OpenFolderAndClose(PathBuf),
+    OpenPwEdit,
+    ClosePwEdit,
 }
 
 enum QoEvent {
@@ -913,7 +915,7 @@ impl QuickOpenController {
                     self.taskbar.set_state(TaskbarState::Paused(PROGRESS_TOTAL));
                     self.pw_modal_visible = true;
                     self.pw_wrong = wrong_password;
-                    self.open_pw_edit();
+                    action = QoAction::OpenPwEdit;
                 }
                 QoEvent::Error(msg) => {
                     let err_val = match ratio_to_permille(self.progress_ratio) {
@@ -942,75 +944,11 @@ impl QuickOpenController {
                 }
             }
         }
-        if matches!(action, QoAction::None) {
+        if !matches!(action, QoAction::OpenFolderAndClose(_)) {
             self.sync_anim();
             self.repaint();
         }
         action
-    }
-
-    fn ensure_pw_edit(&mut self) -> HWND {
-        if let Some(h) = self.pw_edit_hwnd {
-            return h;
-        }
-        unsafe {
-            let hinstance = GetModuleHandleW(None).unwrap();
-            let family = resolve_font(&self.dwrite);
-            let scale = self.dpi_scale();
-            let font = CreateFontW(
-                -(13.0 * scale).round() as i32,
-                0, 0, 0, 400, 0, 0, 0,
-                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                &family,
-            );
-            let edit = CreateWindowExW(
-                Default::default(),
-                w!("EDIT"),
-                PCWSTR::null(),
-                WS_CHILD | WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | ES_PASSWORD) as u32),
-                0, 0, 100, 20,
-                Some(self.hwnd),
-                None,
-                Some(hinstance.into()),
-                None,
-            )
-            .expect("Failed to create password input");
-            SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            let _ = SetWindowSubclass(edit, Some(pw_edit_subclass), 1, self.hwnd.0 as usize);
-            self.pw_edit_font = Some(font);
-            self.pw_edit_hwnd = Some(edit);
-            edit
-        }
-    }
-
-    fn open_pw_edit(&mut self) {
-        let edit = self.ensure_pw_edit();
-        let (_, input_r, _, _) = pw_modal_rects();
-        let s = self.dpi_scale();
-        unsafe {
-            let _ = SetWindowTextW(edit, w!(""));
-            let _ = SetWindowPos(
-                edit,
-                None,
-                ((input_r.left + 8.0) * s).round() as i32,
-                ((input_r.top + 6.0) * s).round() as i32,
-                ((input_r.right - input_r.left - 16.0) * s).round() as i32,
-                ((input_r.bottom - input_r.top - 12.0) * s).round() as i32,
-                SWP_NOZORDER,
-            );
-            let _ = ShowWindow(edit, SW_SHOW);
-            let _ = SetFocus(Some(edit));
-        }
-    }
-
-    fn close_pw_edit(&mut self) {
-        if let Some(edit) = self.pw_edit_hwnd {
-            unsafe {
-                let _ = ShowWindow(edit, SW_HIDE);
-                let _ = SetFocus(Some(self.hwnd));
-            }
-        }
     }
 
     fn read_pw(&self) -> String {
@@ -1026,24 +964,24 @@ impl QuickOpenController {
         }
     }
 
-    fn submit_pw(&mut self) {
+    fn submit_pw(&mut self) -> QoAction {
         let pw = self.read_pw();
         if pw.is_empty() {
             self.pw_wrong = true;
             self.repaint();
-            return;
+            return QoAction::None;
         }
         self.pw_modal_visible = false;
-        self.close_pw_edit();
         self.start_extract(Some(pw));
+        QoAction::ClosePwEdit
     }
 
-    fn cancel_pw(&mut self) {
+    fn cancel_pw(&mut self) -> QoAction {
         self.pw_modal_visible = false;
         self.pw_wrong = false;
         self.taskbar.clear();
-        self.close_pw_edit();
         self.repaint();
+        QoAction::ClosePwEdit
     }
 
     fn handle_click(&mut self, hit: QoHit) -> QoAction {
@@ -1072,8 +1010,8 @@ impl QuickOpenController {
             QoHit::BtnSettings => {
                 return QoAction::OpenSettings;
             }
-            QoHit::PwCancel => self.cancel_pw(),
-            QoHit::PwSubmit => self.submit_pw(),
+            QoHit::PwCancel => return self.cancel_pw(),
+            QoHit::PwSubmit => return self.submit_pw(),
             QoHit::None => {}
         }
         self.repaint();
@@ -1527,9 +1465,10 @@ unsafe extern "system" fn qo_wnd_proc(
             if vk == VK_ESCAPE.0 {
                 let mut ctrl = cell.borrow_mut();
                 if ctrl.pw_modal_visible {
-                    ctrl.cancel_pw();
+                    let action = ctrl.cancel_pw();
                     drop(ctrl);
                     flush_qo_taskbar(hwnd);
+                    run_qo_action(hwnd, action);
                 } else {
                     if let Some(token) = &ctrl.cancel_token {
                         token.cancel();
@@ -1579,11 +1518,7 @@ unsafe extern "system" fn qo_wnd_proc(
         WM_QO_EVENT | WM_QO_CACHE_READY => {
             let action = cell.borrow_mut().drain_events();
             flush_qo_taskbar(hwnd);
-            if let QoAction::OpenFolderAndClose(folder) = action {
-                open_in_file_manager(&folder);
-                close_default_apps_if_open();
-                let _ = DestroyWindow(hwnd);
-            }
+            run_qo_action(hwnd, action);
             return LRESULT(0);
         }
         WM_QO_SETTINGS_CHANGED => {
@@ -1593,13 +1528,15 @@ unsafe extern "system" fn qo_wnd_proc(
             return LRESULT(0);
         }
         WM_QO_PW_SUBMIT => {
-            cell.borrow_mut().submit_pw();
+            let action = cell.borrow_mut().submit_pw();
             flush_qo_taskbar(hwnd);
+            run_qo_action(hwnd, action);
             return LRESULT(0);
         }
         WM_QO_PW_CANCEL => {
-            cell.borrow_mut().cancel_pw();
+            let action = cell.borrow_mut().cancel_pw();
             flush_qo_taskbar(hwnd);
+            run_qo_action(hwnd, action);
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -1662,6 +1599,76 @@ unsafe fn flush_qo_taskbar(hwnd: HWND) {
     }
 }
 
+unsafe fn open_pw_edit_control(hwnd: HWND) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<QuickOpenController>;
+    if ptr.is_null() {
+        return;
+    }
+    let (existing_edit, family, s) = {
+        let ctrl = (*ptr).borrow();
+        (ctrl.pw_edit_hwnd, resolve_font(&ctrl.dwrite), ctrl.dpi_scale())
+    };
+    let edit = if let Some(h) = existing_edit {
+        h
+    } else {
+        let hinstance = GetModuleHandleW(None).unwrap();
+        let font = CreateFontW(
+            -(13.0 * s).round() as i32,
+            0, 0, 0, 400, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            &family,
+        );
+        let created = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            PCWSTR::null(),
+            WS_CHILD | WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | ES_PASSWORD) as u32),
+            0, 0, 100, 20,
+            Some(hwnd),
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("Failed to create password input");
+        SendMessageW(created, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        let _ = SetWindowSubclass(created, Some(pw_edit_subclass), 1, hwnd.0 as usize);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<QuickOpenController>;
+        if ptr.is_null() {
+            return;
+        }
+        let mut ctrl = (*ptr).borrow_mut();
+        ctrl.pw_edit_font = Some(font);
+        ctrl.pw_edit_hwnd = Some(created);
+        created
+    };
+    let (_, input_r, _, _) = pw_modal_rects();
+    let _ = SetWindowTextW(edit, w!(""));
+    let _ = SetWindowPos(
+        edit,
+        None,
+        ((input_r.left + 8.0) * s).round() as i32,
+        ((input_r.top + 6.0) * s).round() as i32,
+        ((input_r.right - input_r.left - 16.0) * s).round() as i32,
+        ((input_r.bottom - input_r.top - 12.0) * s).round() as i32,
+        SWP_NOZORDER,
+    );
+    let _ = ShowWindow(edit, SW_SHOW);
+    let _ = SetFocus(Some(edit));
+}
+
+unsafe fn close_pw_edit_control(hwnd: HWND) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<QuickOpenController>;
+    if ptr.is_null() {
+        return;
+    }
+    let edit_opt = (*ptr).borrow().pw_edit_hwnd;
+    if let Some(edit) = edit_opt {
+        let _ = ShowWindow(edit, SW_HIDE);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
 unsafe fn run_qo_action(hwnd: HWND, action: QoAction) {
     match action {
         QoAction::Close => {
@@ -1676,6 +1683,8 @@ unsafe fn run_qo_action(hwnd: HWND, action: QoAction) {
             close_default_apps_if_open();
             let _ = DestroyWindow(hwnd);
         }
+        QoAction::OpenPwEdit => open_pw_edit_control(hwnd),
+        QoAction::ClosePwEdit => close_pw_edit_control(hwnd),
         QoAction::None => {}
     }
 }
