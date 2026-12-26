@@ -6,6 +6,7 @@ mod default_apps_win;
 mod drop_target;
 mod icon_cache;
 mod managers;
+mod passwords;
 mod quick_open;
 mod render;
 mod settings;
