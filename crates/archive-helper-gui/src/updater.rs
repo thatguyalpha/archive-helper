@@ -171,6 +171,20 @@ fn portable_artifact_paths(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((new_path, old_path))
 }
 
+pub fn has_portable_update_backup() -> bool {
+    std::env::current_exe()
+        .ok()
+        .filter(|exe| !is_installed_exe_path(exe))
+        .and_then(|exe| portable_artifact_paths(&exe))
+        .is_some_and(|(_, old_path)| old_path.exists())
+}
+
+fn allow_set_foreground(pid: u32) {
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+    }
+}
+
 pub fn cleanup_portable_update_artifacts() {
     if let Ok(exe_path) = std::env::current_exe() {
         if is_installed_exe_path(&exe_path) {
@@ -552,12 +566,17 @@ async fn install_update_inner(
                 return Err("Missing downloaded installer".to_string());
             };
             drop(guard);
-            if let Err(e) = std::process::Command::new(&path).arg("/S").spawn() {
-                let msg = format!("Install failed: {e}");
-                let mut g = inner.lock().await;
-                g.error_message = Some(msg.clone());
-                sink(AppEvent::UpdateState(g.to_payload()));
-                return Err(msg);
+            match std::process::Command::new(&path).arg("/S").spawn() {
+                Ok(child) => {
+                    allow_set_foreground(child.id());
+                }
+                Err(e) => {
+                    let msg = format!("Install failed: {e}");
+                    let mut g = inner.lock().await;
+                    g.error_message = Some(msg.clone());
+                    sink(AppEvent::UpdateState(g.to_payload()));
+                    return Err(msg);
+                }
             }
             Ok(())
         }
@@ -592,10 +611,15 @@ fn replace_and_relaunch_portable(staged_path: &Path) -> Result<(), String> {
         return Err(format!("Failed to place updated executable: {e}"));
     }
 
-    if let Err(e) = std::process::Command::new(&exe_path).spawn() {
-        let _ = std::fs::rename(&exe_path, staged_path);
-        let _ = std::fs::rename(&old_path, &exe_path);
-        return Err(format!("Failed to launch updated executable: {e}"));
+    match std::process::Command::new(&exe_path).arg("--focus").spawn() {
+        Ok(child) => {
+            allow_set_foreground(child.id());
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&exe_path, staged_path);
+            let _ = std::fs::rename(&old_path, &exe_path);
+            return Err(format!("Failed to launch updated executable: {e}"));
+        }
     }
 
     Ok(())

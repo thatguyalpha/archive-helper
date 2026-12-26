@@ -99,8 +99,10 @@ Section "Install"
   WriteRegStr HKCU "Software\ArchiveHelper\Capabilities" "ApplicationDescription" "Fast archive extractor and quick-open launcher"
   WriteRegStr HKCU "Software\RegisteredApplications" "ArchiveHelper" "Software\ArchiveHelper\Capabilities"
 
-  IfSilent 0 +2
-    Exec '"$INSTDIR\ArchiveHelper.exe"'
+  IfSilent 0 skip_relaunch
+    System::Call 'user32::AllowSetForegroundWindow(i -1)'
+    Exec '"$INSTDIR\ArchiveHelper.exe" --focus'
+  skip_relaunch:
 SectionEnd
 
 Section "Uninstall"
