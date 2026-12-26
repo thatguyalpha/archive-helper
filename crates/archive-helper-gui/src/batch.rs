@@ -143,7 +143,6 @@ pub(crate) fn scan_zip_source(path: &Path, predict_ext: bool) -> (u64, usize, Op
     }
 }
 
-#[cfg(test)]
 pub(crate) fn parallel_scan_items<T, F>(items: &[String], fast: bool, scan_fn: F) -> Vec<T>
 where
     T: Send + Clone + Default,
