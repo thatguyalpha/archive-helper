@@ -413,8 +413,11 @@ pub fn start_zip_batch(
             max_threads: Some(per_job_threads),
         };
 
-        let (init_items, tasks): (Vec<QueueItemInit>, Vec<BatchTask>) =
-            if let Some(custom_name) = single_zip_name {
+        let (init_items, id_to_label, tasks): (
+            Vec<QueueItemInit>,
+            HashMap<String, String>,
+            Vec<BatchTask>,
+        ) = if let Some(custom_name) = single_zip_name {
                 let scanned =
                     parallel_scan_items_cancellable(&items, fast, Some(&cancel_token), quick_scan_folder);
                 if cancel_token.is_cancelled() {
@@ -436,6 +439,13 @@ pub fn start_zip_batch(
                     total_b += b;
                     total_f += f;
                 }
+                let label = if items.len() == 1 {
+                    format!("{}.zip ({})", custom_name, items[0])
+                } else {
+                    format!("{}.zip ({} sources)", custom_name, items.len())
+                };
+                let mut labels = HashMap::with_capacity(1);
+                labels.insert("single".to_string(), label);
                 let init = vec![QueueItemInit {
                     id: "single".to_string(),
                     name: format!("{}.zip", custom_name),
@@ -448,7 +458,7 @@ pub fn start_zip_batch(
                     custom_name: Some(custom_name),
                     options,
                 }];
-                (init, tasks)
+                (init, labels, tasks)
             } else {
                 let total_count = items.len();
                 let scanned = parallel_scan_items_cancellable(
@@ -490,6 +500,12 @@ pub fn start_zip_batch(
                     })
                     .collect();
 
+                let labels: HashMap<String, String> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (format!("item_{}", i), p.clone()))
+                    .collect();
+
                 let tasks: Vec<BatchTask> = items
                     .into_iter()
                     .zip(scanned)
@@ -514,7 +530,7 @@ pub fn start_zip_batch(
                         }
                     })
                     .collect();
-                (init, tasks)
+                (init, labels, tasks)
             };
 
         let mut grand_total_bytes = 0u64;
@@ -587,6 +603,11 @@ pub fn start_zip_batch(
                     }));
                 }
                 BatchTaskResult::Zip(Err(e)) => {
+                    let msg = match id_to_label.get(&id) {
+                        Some(label) => format!("{label}: {e}"),
+                        None => format!("{id}: {e}"),
+                    };
+                    crate::error_log::append_entry("zip", &msg);
                     if first_error.is_none() {
                         first_error = Some(e.to_string());
                     }
@@ -812,6 +833,11 @@ pub fn start_unzip_batch(
                     }));
                 }
                 BatchTaskResult::Unzip(Err(e)) => {
+                    let msg = match id_to_path.get(&id) {
+                        Some(path) => format!("{path}: {e}"),
+                        None => format!("{id}: {e}"),
+                    };
+                    crate::error_log::append_entry("unzip", &msg);
                     if first_error.is_none() {
                         first_error = Some(e.to_string());
                     }
@@ -932,6 +958,7 @@ pub fn start_unzip_batch(
                             }));
                         }
                         Err(e) => {
+                            crate::error_log::append_entry("unzip", &format!("{path_str}: {e}"));
                             if first_error.is_none() {
                                 first_error = Some(e.to_string());
                             }

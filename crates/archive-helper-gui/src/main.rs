@@ -4,6 +4,7 @@ mod batch;
 mod cli;
 mod default_apps_win;
 mod drop_target;
+mod error_log;
 mod icon_cache;
 mod managers;
 mod passwords;
