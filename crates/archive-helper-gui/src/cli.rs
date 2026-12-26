@@ -126,19 +126,26 @@ OPTIONS:
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolvedLaunch {
+    MainGui { focus: bool },
+    QuickOpen(Vec<PathBuf>),
+}
+
 #[derive(Debug)]
 pub enum LaunchMode {
-    MainGui,
+    MainGui { focus: bool },
     QuickOpen(Vec<PathBuf>),
     Bench(CliConfig),
 }
 
 fn parse_args(args: &[String]) -> Result<LaunchMode, String> {
     if args.len() <= 1 {
-        return Ok(LaunchMode::MainGui);
+        return Ok(LaunchMode::MainGui { focus: false });
     }
 
     let mut cfg = CliConfig::default();
+    let mut focus = false;
     let mut positional: Vec<PathBuf> = Vec::new();
     let mut after_double_dash = false;
     let mut i = 1;
@@ -156,6 +163,7 @@ fn parse_args(args: &[String]) -> Result<LaunchMode, String> {
                 std::process::exit(0);
             }
             "-bench" | "--bench" => cfg.bench = true,
+            "-focus" | "--focus" => focus = true,
             "-all-children" | "--all-children" => cfg.all_children = true,
             "-fast" | "--fast" => cfg.mode = BenchMode::Fast,
             "-normal" | "--normal" => cfg.mode = BenchMode::Normal,
@@ -249,7 +257,7 @@ fn parse_args(args: &[String]) -> Result<LaunchMode, String> {
         return Ok(LaunchMode::QuickOpen(archives));
     }
 
-    Ok(LaunchMode::MainGui)
+    Ok(LaunchMode::MainGui { focus })
 }
 
 fn fmt_gib(bytes: u64) -> f64 {
@@ -606,11 +614,11 @@ fn execute_bench(cfg: CliConfig) -> Result<(), String> {
 }
 
 /// Resolves CLI arguments into either a bench run (returning exit code), Quick-Open paths, or MainGui.
-pub fn resolve_launch_mode() -> Result<Option<Vec<PathBuf>>, i32> {
+pub fn resolve_launch_mode() -> Result<ResolvedLaunch, i32> {
     let args: Vec<String> = std::env::args().collect();
     match parse_args(&args) {
-        Ok(LaunchMode::MainGui) => Ok(None),
-        Ok(LaunchMode::QuickOpen(paths)) => Ok(Some(paths)),
+        Ok(LaunchMode::MainGui { focus }) => Ok(ResolvedLaunch::MainGui { focus }),
+        Ok(LaunchMode::QuickOpen(paths)) => Ok(ResolvedLaunch::QuickOpen(paths)),
         Ok(LaunchMode::Bench(cfg)) => match execute_bench(cfg) {
             Ok(()) => Err(0),
             Err(e) => {
@@ -633,7 +641,16 @@ mod tests {
     #[test]
     fn test_parse_args_modes() {
         let main_args = vec!["ArchiveHelper.exe".to_string()];
-        assert!(matches!(parse_args(&main_args).unwrap(), LaunchMode::MainGui));
+        assert!(matches!(
+            parse_args(&main_args).unwrap(),
+            LaunchMode::MainGui { focus: false }
+        ));
+
+        let focus_args = vec!["ArchiveHelper.exe".to_string(), "--focus".to_string()];
+        assert!(matches!(
+            parse_args(&focus_args).unwrap(),
+            LaunchMode::MainGui { focus: true }
+        ));
 
         let bench_args = vec!["ArchiveHelper.exe".to_string(), "-bench".to_string()];
         assert!(matches!(parse_args(&bench_args).unwrap(), LaunchMode::Bench(_)));
