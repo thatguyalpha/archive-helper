@@ -9,15 +9,12 @@ crossbeam-channel = "0.5.17"
 dunce = "1.0.5"
 fastrand = "2.5.0"
 filetime = "0.2.29"
-normpath = "1.5.2"
 rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tempfile = "3.27.0"
 thiserror = "2.0.21"
 time = "0.3.55"
 tracing = "0.1.44"
-walkdir = "2.5.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security"] }
 zip = { version = "9.0.3", default-features = false, features = ["deflate", "time", "aes-crypto"] }
 tar = "0.4"
@@ -27,3 +24,9 @@ xz2 = "0.1"
 zstd = "0.14"
 sevenz-rust2 = { version = "0.28", features = ["aes256"] }
 unrar = "0.5"
+
+[target.'cfg(not(windows))'.dependencies]
+walkdir = "2.5.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
