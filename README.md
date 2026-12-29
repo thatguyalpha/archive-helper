@@ -1,4 +1,4 @@
-# Archive helper
+# Archive Helper
 optimized self-contained `Store` zips manager
 
 ## Install
