@@ -27,6 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_core::{w, BOOL, HSTRING, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::chrome::{self, ChromeState};
+use crate::icon_cache::D2dIconCache;
 use crate::svg_path::build_svg_path_geometry;
 use crate::ui_types::{
     format_bytes, operation_control_rects, password_modal_rects, portable_modal_rects, rect, rgb,
@@ -37,6 +39,7 @@ use crate::ui_types::{
 };
 use crate::updater::UpdateStatus;
 
+const ICON_ICO: &[u8] = include_bytes!("../icons/icon.ico");
 const FOLDER_SVG: &str = "M 40,130 L 40,400 A 30,30 0 0 0 70,430 L 445,430 A 30,30 0 0 0 475,400 L 475,157 A 30,30 0 0 0 445,127 L 290,127 C 265,127 240,82 212,82 L 70,82 A 30,30 0 0 0 40,112 Z M 189,260 A 63,63 0 1 0 315,260 A 63,63 0 1 0 189,260 Z M 308,316 L 354,362";
 const CHECKBOX_CHECK_SVG: &str = "M 2.5,7.5 L 6,11 L 13.5,3.5";
 const BADGE_CHECK_SVG: &str = "M 0,5.3 L 4.1,9.6 L 12.0,0";
@@ -90,6 +93,7 @@ pub struct Renderer {
     dwrite_factory: IDWriteFactory,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
+    icon_cache: D2dIconCache,
 
     round_stroke: ID2D1StrokeStyle,
     round_join_stroke: ID2D1StrokeStyle,
@@ -129,6 +133,7 @@ pub struct Renderer {
     fmt_modal_subtext: IDWriteTextFormat,
     fmt_modal_err: IDWriteTextFormat,
     fmt_modal_btn: IDWriteTextFormat,
+    fmt_chrome_title: IDWriteTextFormat,
     _ellipsis_trimming: IDWriteInlineObject,
 }
 
@@ -298,6 +303,8 @@ impl Renderer {
             fmt_summary_compact.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             fmt_modal_subtext.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
 
+            let fmt_chrome_title = chrome::create_title_format(&dwrite_factory)?;
+
             let mut renderer = Self {
                 hwnd,
                 geom_folder: build_svg_path_geometry(&d2d_factory, FOLDER_SVG)?,
@@ -329,6 +336,7 @@ impl Renderer {
                 dwrite_factory,
                 rt: None,
                 brush: None,
+                icon_cache: D2dIconCache::new(),
                 round_stroke,
                 round_join_stroke,
                 fmt_card_label,
@@ -346,6 +354,7 @@ impl Renderer {
                 fmt_modal_subtext,
                 fmt_modal_err,
                 fmt_modal_btn,
+                fmt_chrome_title,
                 _ellipsis_trimming: ellipsis_trimming,
             };
             renderer.ensure_render_target()?;
@@ -505,17 +514,19 @@ impl Renderer {
         }
     }
 
-    pub fn paint(&mut self, state: &UiState) {
+    pub fn paint(&mut self, state: &UiState, chrome_state: &ChromeState) {
         if self.ensure_render_target().is_err() {
             return;
         }
         let Some(rt) = self.rt.clone() else { return };
         let Some(brush) = self.brush.clone() else { return };
+        let app_icon = self.icon_cache.get_or_create_ah(&rt, ICON_ICO);
 
         unsafe {
             rt.BeginDraw();
             rt.SetTransform(&identity_matrix());
             rt.Clear(Some(&rgb(0x161616)));
+            rt.SetTransform(&chrome::client_transform());
 
             self.draw_cards(&rt, &brush, state);
             self.draw_checkboxes(&rt, &brush, state);
@@ -532,10 +543,22 @@ impl Renderer {
                 self.draw_password_modal(&rt, &brush, state);
             }
 
+            rt.SetTransform(&identity_matrix());
+            chrome::draw_chrome(
+                &rt,
+                &brush,
+                &self.fmt_chrome_title,
+                app_icon.as_ref(),
+                WINDOW_WIDTH,
+                WINDOW_HEIGHT + chrome::TITLEBAR_HEIGHT,
+                chrome_state,
+            );
+
             let hr = rt.EndDraw(None, None);
             if hr.is_err() {
                 self.rt = None;
                 self.brush = None;
+                self.icon_cache.clear();
             }
         }
     }
@@ -1881,11 +1904,12 @@ impl Renderer {
         stroke_width_vb: f32,
         stroke_style: &ID2D1StrokeStyle,
     ) {
-        let mat = viewbox_matrix(vb.0, vb.1, vb.2, vb.3, target);
+        let mut mat = viewbox_matrix(vb.0, vb.1, vb.2, vb.3, target);
+        mat.M32 += chrome::TITLEBAR_HEIGHT;
         rt.SetTransform(&mat);
         brush.SetColor(&color);
         rt.DrawGeometry(geom, brush, stroke_width_vb, Some(stroke_style));
-        rt.SetTransform(&identity_matrix());
+        rt.SetTransform(&chrome::client_transform());
     }
 
     unsafe fn draw_svg_fill(
@@ -1897,11 +1921,12 @@ impl Renderer {
         target: D2D_RECT_F,
         color: D2D1_COLOR_F,
     ) {
-        let mat = viewbox_matrix(vb.0, vb.1, vb.2, vb.3, target);
+        let mut mat = viewbox_matrix(vb.0, vb.1, vb.2, vb.3, target);
+        mat.M32 += chrome::TITLEBAR_HEIGHT;
         rt.SetTransform(&mat);
         brush.SetColor(&color);
         rt.FillGeometry(geom, brush, None);
-        rt.SetTransform(&identity_matrix());
+        rt.SetTransform(&chrome::client_transform());
     }
 }
 
