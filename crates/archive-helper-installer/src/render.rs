@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_core::{w, BOOL, HSTRING, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::chrome::{self, ChromeState};
 use crate::svg_path::build_svg_path_geometry;
 
 pub const WIN_WIDTH: f32 = 340.0;
@@ -226,6 +227,7 @@ pub struct Renderer {
     fmt_btn_lg: IDWriteTextFormat,
     fmt_btn: IDWriteTextFormat,
     fmt_chk: IDWriteTextFormat,
+    fmt_chrome_title: IDWriteTextFormat,
 }
 
 impl Renderer {
@@ -343,6 +345,8 @@ impl Renderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
 
+            let fmt_chrome_title = chrome::create_title_format(&dwrite_factory)?;
+
             let mut renderer = Self {
                 hwnd,
                 geom_folder: build_svg_path_geometry(&d2d_factory, FOLDER_SVG)?,
@@ -363,6 +367,7 @@ impl Renderer {
                 fmt_btn_lg,
                 fmt_btn,
                 fmt_chk,
+                fmt_chrome_title,
             };
             renderer.ensure_render_target()?;
             Ok(renderer)
@@ -457,7 +462,7 @@ impl Renderer {
         }
     }
 
-    pub fn paint(&mut self, state: &mut UiState) {
+    pub fn paint(&mut self, state: &mut UiState, chrome_state: &ChromeState) {
         if self.ensure_render_target().is_err() {
             return;
         }
@@ -470,6 +475,7 @@ impl Renderer {
             rt.BeginDraw();
             rt.SetTransform(&identity_matrix());
             rt.Clear(Some(&rgb(0x161616)));
+            rt.SetTransform(&chrome::client_transform());
 
             let rcx = WIN_WIDTH * 0.5;
             let rcy = state.ring_y;
@@ -485,6 +491,17 @@ impl Renderer {
                 Screen::Uninstalled => self.draw_uninstalled(&rt, &brush, state),
                 Screen::Error => self.draw_error(&rt, &brush, state),
             }
+
+            rt.SetTransform(&identity_matrix());
+            chrome::draw_chrome(
+                &rt,
+                &brush,
+                &self.fmt_chrome_title,
+                self.app_icon.as_ref(),
+                WIN_WIDTH,
+                WIN_HEIGHT + chrome::TITLEBAR_HEIGHT,
+                chrome_state,
+            );
 
             if rt.EndDraw(None, None).is_err() {
                 self.rt = None;
@@ -1266,11 +1283,12 @@ impl Renderer {
         color: D2D1_COLOR_F,
         stroke_width_vb: f32,
     ) {
-        let mat = viewbox_matrix(vb.0, vb.1, vb.2, vb.3, target);
+        let mut mat = viewbox_matrix(vb.0, vb.1, vb.2, vb.3, target);
+        mat.M32 += chrome::TITLEBAR_HEIGHT;
         rt.SetTransform(&mat);
         brush.SetColor(&color);
         rt.DrawGeometry(geom, brush, stroke_width_vb, Some(&self.round_stroke));
-        rt.SetTransform(&identity_matrix());
+        rt.SetTransform(&chrome::client_transform());
     }
 }
 

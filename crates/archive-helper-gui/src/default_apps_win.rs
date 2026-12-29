@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
@@ -40,13 +40,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA,
     HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, SW_RESTORE, SW_SHOW, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST,
+    WM_NCMOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows_core::{w, BOOL, HSTRING};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::chrome::{self, ChromeHit, ChromeState};
 use crate::icon_cache::{draw_bitmap_in_rect, D2dIconCache};
 use crate::managers::{
     apply_all_to_manager, apply_extension_default, current_identity, custom_manager_id,
@@ -179,6 +181,7 @@ struct DefaultAppsController {
     fmt_group: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_status: IDWriteTextFormat,
+    fmt_chrome_title: IDWriteTextFormat,
 
     settings: AppSettings,
     managers: Vec<ArchiveManager>,
@@ -206,6 +209,7 @@ struct DefaultAppsController {
     h_dragging: bool,
     h_drag_offset: f32,
     tracking_mouse: bool,
+    chrome: ChromeState,
 
     evt_rx: Receiver<DaEvent>,
     evt_tx: mpsc::Sender<DaEvent>,
@@ -241,15 +245,8 @@ pub fn open_or_focus_default_apps(notify_hwnd: Option<HWND>, notify_msg: u32) {
         let scale = if sys_dpi > 0 { sys_dpi as f32 / 96.0 } else { 1.0 };
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let ex_style = WS_EX_APPWINDOW;
-        let mut wr = RECT {
-            left: 0,
-            top: 0,
-            right: (DA_WIDTH * scale).round() as i32,
-            bottom: (DA_HEIGHT * scale).round() as i32,
-        };
-        let _ = AdjustWindowRectExForDpi(&mut wr, style, false, ex_style, sys_dpi);
-        let win_w = wr.right - wr.left;
-        let win_h = wr.bottom - wr.top;
+        let win_w = (DA_WIDTH * scale).round() as i32;
+        let win_h = ((DA_HEIGHT + chrome::TITLEBAR_HEIGHT) * scale).round() as i32;
 
         let mut x = CW_USEDEFAULT;
         let mut y = CW_USEDEFAULT;
@@ -282,20 +279,7 @@ pub fn open_or_focus_default_apps(notify_hwnd: Option<HWND>, notify_msg: u32) {
             return;
         };
 
-        let dark: i32 = 1;
-        let cap: u32 = 0x00161616;
-        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as _,
-            std::mem::size_of::<i32>() as u32,
-        );
-        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWA_CAPTION_COLOR,
-            &cap as *const _ as _,
-            std::mem::size_of::<u32>() as u32,
-        );
+        let rounded_corners = chrome::apply_window_frame(hwnd);
 
         let (icon_small, icon_big) = crate::load_ico_pair(ICON_ICO);
         if let Some(ic) = icon_small {
@@ -312,6 +296,7 @@ pub fn open_or_focus_default_apps(notify_hwnd: Option<HWND>, notify_msg: u32) {
             bg_brush,
             icon_small,
             icon_big,
+            rounded_corners,
         ) else {
             let _ = DestroyWindow(hwnd);
             let _ = DeleteObject(bg_brush.into());
@@ -344,6 +329,7 @@ impl DefaultAppsController {
         bg_brush: HBRUSH,
         icon_small: Option<HICON>,
         icon_big: Option<HICON>,
+        rounded_corners: bool,
     ) -> windows_core::Result<Self> {
         let d2d_factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
@@ -371,6 +357,7 @@ impl DefaultAppsController {
         let fmt_group = make_fmt(&dwrite, &family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         let fmt_small = make_fmt(&dwrite, &family, DWRITE_FONT_WEIGHT_NORMAL, 11.0, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         let fmt_status = make_fmt(&dwrite, &family, DWRITE_FONT_WEIGHT_NORMAL, 11.5, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let fmt_chrome_title = chrome::create_title_format(&dwrite)?;
         unsafe {
             let _ = fmt_hdr.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = fmt_small.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -422,6 +409,7 @@ impl DefaultAppsController {
             fmt_group,
             fmt_small,
             fmt_status,
+            fmt_chrome_title,
             settings,
             managers: Vec::new(),
             os_defaults: HashMap::new(),
@@ -445,6 +433,7 @@ impl DefaultAppsController {
             h_dragging: false,
             h_drag_offset: 0.0,
             tracking_mouse: false,
+            chrome: ChromeState::new("Archive Helper — Default Apps", rounded_corners),
             evt_rx,
             evt_tx,
         };
@@ -1059,10 +1048,13 @@ impl DefaultAppsController {
             icon_map.insert(mgr.id.clone(), bmp);
         }
 
+        let ah_bmp = self.icon_cache.get_or_create_ah(&rt, ICON_ICO);
+
         unsafe {
             rt.BeginDraw();
             rt.SetTransform(&identity());
             rt.Clear(Some(&rgb(0x161616)));
+            rt.SetTransform(&chrome::client_transform());
 
             // Top bar
             let (mode_label, mode_bg, mode_border, mode_fg) = match &self.reg_state {
@@ -1494,6 +1486,17 @@ impl DefaultAppsController {
                 draw_text(&rt, &brush, &self.fmt_btn, "Unhide all", all_rect, rgba(0xFFFFFF, a));
             }
 
+            rt.SetTransform(&identity());
+            chrome::draw_chrome(
+                &rt,
+                &brush,
+                &self.fmt_chrome_title,
+                ah_bmp.as_ref(),
+                DA_WIDTH,
+                DA_HEIGHT + chrome::TITLEBAR_HEIGHT,
+                &self.chrome,
+            );
+
             if rt.EndDraw(None, None).is_err() {
                 self.rt = None;
                 self.brush = None;
@@ -1566,11 +1569,11 @@ impl DefaultAppsController {
         let th = target.bottom - target.top;
         let scale = (tw / (vb.2 - vb.0)).min(th / (vb.3 - vb.1));
         let tx = target.left + (tw - (vb.2 - vb.0) * scale) * 0.5 - vb.0 * scale;
-        let ty = target.top + (th - (vb.3 - vb.1) * scale) * 0.5 - vb.1 * scale;
+        let ty = target.top + (th - (vb.3 - vb.1) * scale) * 0.5 - vb.1 * scale + chrome::TITLEBAR_HEIGHT;
         rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: tx, M32: ty });
         brush.SetColor(&color);
         rt.DrawGeometry(geom, brush, stroke_w, Some(&self.round_stroke));
-        rt.SetTransform(&identity());
+        rt.SetTransform(&chrome::client_transform());
     }
 }
 
@@ -1580,6 +1583,19 @@ unsafe extern "system" fn da_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(res) = chrome::handle_pre_init_nc_message(hwnd, msg, wparam, lparam) {
+        if msg == WM_NCACTIVATE {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<DefaultAppsController>;
+            if !ptr.is_null() {
+                if let Ok(mut ctrl) = (*ptr).try_borrow_mut() {
+                    ctrl.chrome.is_active = wparam.0 != 0;
+                    ctrl.repaint();
+                }
+            }
+        }
+        return res;
+    }
+
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<DefaultAppsController>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1587,6 +1603,25 @@ unsafe extern "system" fn da_wnd_proc(
     let cell = &*ptr;
 
     match msg {
+        WM_NCHITTEST => {
+            if let Some(res) = chrome::handle_nchittest(hwnd, lparam, DA_WIDTH) {
+                return res;
+            }
+        }
+        WM_NCMOUSEMOVE => {
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                if ctrl.chrome.handle_nc_mouse_move() {
+                    ctrl.repaint();
+                }
+            }
+        }
+        WM_CAPTURECHANGED => {
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                if ctrl.chrome.handle_capture_changed() {
+                    ctrl.repaint();
+                }
+            }
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1613,18 +1648,20 @@ unsafe extern "system" fn da_wnd_proc(
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
-            if active {
-                if let Ok(mut ctrl) = cell.try_borrow_mut() {
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                ctrl.chrome.is_active = active;
+                if active {
                     ctrl.refresh_system_state();
-                    ctrl.repaint();
                 }
+                ctrl.repaint();
             }
             return LRESULT(0);
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u16 == 1 {
                 if let Ok(ctrl) = cell.try_borrow() {
-                    let is_ptr = !matches!(ctrl.hover, DaHit::None | DaHit::HiddenPopup);
+                    let is_ptr = ctrl.chrome.hover == ChromeHit::None
+                        && !matches!(ctrl.hover, DaHit::None | DaHit::HiddenPopup);
                     let cur = if is_ptr { IDC_HAND } else { IDC_ARROW };
                     if let Ok(c) = LoadCursorW(None, cur) {
                         SetCursor(Some(c));
@@ -1645,8 +1682,9 @@ unsafe extern "system" fn da_wnd_proc(
                 let _ = TrackMouseEvent(&mut tme);
                 ctrl.tracking_mouse = true;
             }
-            let (x, y) = ctrl.dip(lparam);
+            let (raw_x, raw_y) = ctrl.dip(lparam);
             if ctrl.v_dragging {
+                let y = raw_y - chrome::TITLEBAR_HEIGHT;
                 let max_s = ctrl.max_scroll_y();
                 if max_s > 0.0 {
                     let body = ctrl.grid_body_rect();
@@ -1666,12 +1704,28 @@ unsafe extern "system" fn da_wnd_proc(
                     let thumb = ctrl.h_thumb_rect();
                     let thumb_w = thumb.right - thumb.left;
                     let track_w = (area.right - area.left - thumb_w).max(1.0);
-                    let left = (x - ctrl.h_drag_offset - area.left).clamp(0.0, track_w);
+                    let left = (raw_x - ctrl.h_drag_offset - area.left).clamp(0.0, track_w);
                     ctrl.scroll_x = (left / track_w) * max_s;
                     ctrl.repaint();
                 }
                 return LRESULT(0);
             }
+            let (consumed, chrome_changed) =
+                ctrl.chrome.handle_mouse_move(hwnd, raw_x, raw_y, DA_WIDTH);
+            if consumed || raw_y < chrome::TITLEBAR_HEIGHT {
+                let inner_changed = ctrl.hover != DaHit::None;
+                if inner_changed {
+                    if matches!(ctrl.hover, DaHit::BtnHidden | DaHit::HiddenPopup | DaHit::HiddenItem(_) | DaHit::BtnUnhideAll) {
+                        ctrl.schedule_hide_popup();
+                    }
+                    ctrl.hover = DaHit::None;
+                }
+                if chrome_changed || inner_changed {
+                    ctrl.repaint();
+                }
+                return LRESULT(0);
+            }
+            let (x, y) = (raw_x, raw_y - chrome::TITLEBAR_HEIGHT);
             let next = ctrl.hit_test(x, y);
             let on_popup_area = matches!(next, DaHit::BtnHidden | DaHit::HiddenPopup | DaHit::HiddenItem(_) | DaHit::BtnUnhideAll);
             if on_popup_area {
@@ -1679,7 +1733,7 @@ unsafe extern "system" fn da_wnd_proc(
             } else if matches!(ctrl.hover, DaHit::BtnHidden | DaHit::HiddenPopup | DaHit::HiddenItem(_) | DaHit::BtnUnhideAll) {
                 ctrl.schedule_hide_popup();
             }
-            if ctrl.hover != next {
+            if chrome_changed || ctrl.hover != next {
                 ctrl.hover = next;
                 ctrl.repaint();
             }
@@ -1688,11 +1742,15 @@ unsafe extern "system" fn da_wnd_proc(
         WM_MOUSELEAVE => {
             let mut ctrl = cell.borrow_mut();
             ctrl.tracking_mouse = false;
+            let mut repaint = ctrl.chrome.handle_mouse_leave();
             if matches!(ctrl.hover, DaHit::BtnHidden | DaHit::HiddenPopup | DaHit::HiddenItem(_) | DaHit::BtnUnhideAll) {
                 ctrl.schedule_hide_popup();
             }
             if ctrl.hover != DaHit::None {
                 ctrl.hover = DaHit::None;
+                repaint = true;
+            }
+            if repaint {
                 ctrl.repaint();
             }
             return LRESULT(0);
@@ -1700,7 +1758,13 @@ unsafe extern "system" fn da_wnd_proc(
         WM_LBUTTONDOWN => {
             let pending = {
                 let mut ctrl = cell.borrow_mut();
-                let (x, y) = ctrl.dip(lparam);
+                let (raw_x, raw_y) = ctrl.dip(lparam);
+                if ctrl.chrome.handle_lbutton_down(hwnd, raw_x, raw_y, DA_WIDTH)
+                    || raw_y < chrome::TITLEBAR_HEIGHT
+                {
+                    return LRESULT(0);
+                }
+                let (x, y) = (raw_x, raw_y - chrome::TITLEBAR_HEIGHT);
                 let hit = ctrl.hit_test(x, y);
                 match hit {
                     DaHit::VScrollbar => {
@@ -1766,6 +1830,23 @@ unsafe extern "system" fn da_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            let chrome_action = {
+                let mut ctrl = cell.borrow_mut();
+                let (raw_x, raw_y) = ctrl.dip(lparam);
+                let (consumed, action) =
+                    ctrl.chrome.handle_lbutton_up(hwnd, raw_x, raw_y, DA_WIDTH);
+                if consumed {
+                    Some(action)
+                } else {
+                    None
+                }
+            };
+            if let Some(action) = chrome_action {
+                if let Some(hit) = action {
+                    chrome::execute_action(hwnd, hit);
+                }
+                return LRESULT(0);
+            }
             let mut ctrl = cell.borrow_mut();
             if ctrl.v_dragging || ctrl.h_dragging {
                 ctrl.v_dragging = false;

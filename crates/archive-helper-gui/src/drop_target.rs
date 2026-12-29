@@ -32,7 +32,10 @@ impl NativeDropTarget {
             let _ = ScreenToClient(self.hwnd, &mut client_pt);
             let dpi = GetDpiForWindow(self.hwnd);
             let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-            (client_pt.x as f32 / scale, client_pt.y as f32 / scale)
+            (
+                client_pt.x as f32 / scale,
+                client_pt.y as f32 / scale - crate::chrome::TITLEBAR_HEIGHT,
+            )
         }
     }
 

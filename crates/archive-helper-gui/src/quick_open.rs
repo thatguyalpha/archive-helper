@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_A, VK_CONTROL, VK_D, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
@@ -51,14 +51,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HICON, ICON_BIG,
     ICON_SMALL, IDC_ARROW, IDC_HAND, MSG, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE,
-    WM_TIMER, WINDOW_STYLE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCHITTEST, WM_NCMOUSEMOVE,
+    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WINDOW_STYLE, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
 };
 use windows_core::{w, BOOL, HSTRING, PCWSTR};
 use windows_numerics::Matrix3x2;
 
+use crate::chrome::{self, ChromeHit, ChromeState};
 use crate::default_apps_win::{close_default_apps_if_open, open_or_focus_default_apps};
 use crate::icon_cache::{draw_bitmap_in_rect, D2dIconCache};
 use crate::managers::{
@@ -179,6 +180,7 @@ struct QuickOpenController {
     fmt_chk: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_btn: IDWriteTextFormat,
+    fmt_chrome_title: IDWriteTextFormat,
     _ellipsis: IDWriteInlineObject,
 
     paths: Vec<PathBuf>,
@@ -195,6 +197,7 @@ struct QuickOpenController {
     hover: QoHit,
     active: QoHit,
     tracking_mouse: bool,
+    chrome: ChromeState,
 
     extracting: bool,
     paused: bool,
@@ -255,15 +258,8 @@ pub fn run_quick_open_window(paths: Vec<PathBuf>) {
         let sys_dpi = GetDpiForSystem();
         let scale = if sys_dpi > 0 { sys_dpi as f32 / 96.0 } else { 1.0 };
 
-        let mut wr = RECT {
-            left: 0,
-            top: 0,
-            right: (QO_WIDTH * scale).round() as i32,
-            bottom: (QO_HEIGHT * scale).round() as i32,
-        };
-        let _ = AdjustWindowRectExForDpi(&mut wr, style, false, ex_style, sys_dpi);
-        let win_w = wr.right - wr.left;
-        let win_h = wr.bottom - wr.top;
+        let win_w = (QO_WIDTH * scale).round() as i32;
+        let win_h = ((QO_HEIGHT + chrome::TITLEBAR_HEIGHT) * scale).round() as i32;
 
         // Open on the monitor containing the user's cursor for snappy double-click feel.
         let mut cursor = POINT { x: 0, y: 0 };
@@ -298,21 +294,8 @@ pub fn run_quick_open_window(paths: Vec<PathBuf>) {
         )
         .expect("Failed to create Quick-Open window");
 
-        let dark: i32 = 1;
-        let cap: u32 = 0x00161616;
+        let rounded_corners = chrome::apply_window_frame(hwnd);
         let no_trans: i32 = 1;
-        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as _,
-            std::mem::size_of::<i32>() as u32,
-        );
-        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWA_CAPTION_COLOR,
-            &cap as *const _ as _,
-            std::mem::size_of::<u32>() as u32,
-        );
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
             windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED,
@@ -328,7 +311,7 @@ pub fn run_quick_open_window(paths: Vec<PathBuf>) {
             SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
         }
 
-        let ctrl = QuickOpenController::new(hwnd, paths, bg_brush, edit_bg_brush, icon_small, icon_big)
+        let ctrl = QuickOpenController::new(hwnd, paths, bg_brush, edit_bg_brush, icon_small, icon_big, rounded_corners)
             .expect("Failed to initialize Quick-Open UI");
         let ptr = Box::into_raw(Box::new(RefCell::new(ctrl)));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -373,6 +356,7 @@ impl QuickOpenController {
         edit_bg_brush: HBRUSH,
         icon_small: Option<HICON>,
         icon_big: Option<HICON>,
+        rounded_corners: bool,
     ) -> windows_core::Result<Self> {
         let d2d_factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
@@ -409,6 +393,7 @@ impl QuickOpenController {
         let fmt_chk = make_fmt(&dwrite, &family, DWRITE_FONT_WEIGHT_NORMAL, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         let fmt_small = make_fmt(&dwrite, &family, DWRITE_FONT_WEIGHT_NORMAL, 11.5, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         let fmt_btn = make_fmt(&dwrite, &family, DWRITE_FONT_WEIGHT_MEDIUM, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let fmt_chrome_title = chrome::create_title_format(&dwrite)?;
 
         let ellipsis = unsafe {
             let e = dwrite.CreateEllipsisTrimmingSign(&fmt_title)?;
@@ -507,6 +492,7 @@ impl QuickOpenController {
             fmt_chk,
             fmt_small,
             fmt_btn,
+            fmt_chrome_title,
             _ellipsis: ellipsis,
             paths,
             header_label,
@@ -520,6 +506,7 @@ impl QuickOpenController {
             hover: QoHit::None,
             active: QoHit::None,
             tracking_mouse: false,
+            chrome: ChromeState::new("Archive Helper", rounded_corners),
             extracting: false,
             paused: false,
             cancelling: false,
@@ -1210,6 +1197,7 @@ impl QuickOpenController {
             rt.BeginDraw();
             rt.SetTransform(&identity());
             rt.Clear(Some(&rgb(0x161616)));
+            rt.SetTransform(&chrome::client_transform());
 
             // Header filename + format label
             draw_text(&rt, &brush, &self.fmt_title, &self.header_label, rect(16.0, 14.0, 294.0, 42.0), rgb(0xEEEEEE));
@@ -1526,6 +1514,17 @@ impl QuickOpenController {
                 draw_text(&rt, &brush, &self.fmt_btn, "Unlock & unzip", submit_r, rgb(0xFFFFFF));
             }
 
+            rt.SetTransform(&identity());
+            chrome::draw_chrome(
+                &rt,
+                &brush,
+                &self.fmt_chrome_title,
+                ah_bmp.as_ref(),
+                QO_WIDTH,
+                QO_HEIGHT + chrome::TITLEBAR_HEIGHT,
+                &self.chrome,
+            );
+
             if rt.EndDraw(None, None).is_err() {
                 self.rt = None;
                 self.brush = None;
@@ -1549,11 +1548,11 @@ impl QuickOpenController {
         let th = target.bottom - target.top;
         let scale = (tw / (vb.2 - vb.0)).min(th / (vb.3 - vb.1));
         let tx = target.left + (tw - (vb.2 - vb.0) * scale) * 0.5 - vb.0 * scale;
-        let ty = target.top + (th - (vb.3 - vb.1) * scale) * 0.5 - vb.1 * scale;
+        let ty = target.top + (th - (vb.3 - vb.1) * scale) * 0.5 - vb.1 * scale + chrome::TITLEBAR_HEIGHT;
         rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: tx, M32: ty });
         brush.SetColor(&color);
         rt.DrawGeometry(geom, brush, stroke_w, Some(&self.round_stroke));
-        rt.SetTransform(&identity());
+        rt.SetTransform(&chrome::client_transform());
     }
 
     unsafe fn draw_svg_fill(
@@ -1569,11 +1568,11 @@ impl QuickOpenController {
         let th = target.bottom - target.top;
         let scale = (tw / (vb.2 - vb.0)).min(th / (vb.3 - vb.1));
         let tx = target.left + (tw - (vb.2 - vb.0) * scale) * 0.5 - vb.0 * scale;
-        let ty = target.top + (th - (vb.3 - vb.1) * scale) * 0.5 - vb.1 * scale;
+        let ty = target.top + (th - (vb.3 - vb.1) * scale) * 0.5 - vb.1 * scale + chrome::TITLEBAR_HEIGHT;
         rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: tx, M32: ty });
         brush.SetColor(&color);
         rt.FillGeometry(geom, brush, None);
-        rt.SetTransform(&identity());
+        rt.SetTransform(&chrome::client_transform());
     }
 }
 
@@ -1677,6 +1676,19 @@ unsafe extern "system" fn qo_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(res) = chrome::handle_pre_init_nc_message(hwnd, msg, wparam, lparam) {
+        if msg == WM_NCACTIVATE {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<QuickOpenController>;
+            if !ptr.is_null() {
+                if let Ok(mut ctrl) = (*ptr).try_borrow_mut() {
+                    ctrl.chrome.is_active = wparam.0 != 0;
+                    ctrl.repaint();
+                }
+            }
+        }
+        return res;
+    }
+
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<QuickOpenController>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1684,6 +1696,25 @@ unsafe extern "system" fn qo_wnd_proc(
     let cell = &*ptr;
 
     match msg {
+        WM_NCHITTEST => {
+            if let Some(res) = chrome::handle_nchittest(hwnd, lparam, QO_WIDTH) {
+                return res;
+            }
+        }
+        WM_NCMOUSEMOVE => {
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                if ctrl.chrome.handle_nc_mouse_move() {
+                    ctrl.repaint();
+                }
+            }
+        }
+        WM_CAPTURECHANGED => {
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                if ctrl.chrome.handle_capture_changed() {
+                    ctrl.repaint();
+                }
+            }
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1705,11 +1736,13 @@ unsafe extern "system" fn qo_wnd_proc(
             return LRESULT(0);
         }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) != 0 {
-                let mut ctrl = cell.borrow_mut();
+            let active = (wparam.0 & 0xFFFF) != 0;
+            let mut ctrl = cell.borrow_mut();
+            ctrl.chrome.is_active = active;
+            if active {
                 ctrl.reload_managers();
-                ctrl.repaint();
             }
+            ctrl.repaint();
             return LRESULT(0);
         }
         WM_CTLCOLOREDIT => {
@@ -1722,7 +1755,13 @@ unsafe extern "system" fn qo_wnd_proc(
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u16 == 1 {
                 let ctrl = cell.borrow();
-                let cur = if ctrl.hover != QoHit::None { IDC_HAND } else { IDC_ARROW };
+                let cur = if ctrl.chrome.hover != ChromeHit::None {
+                    IDC_ARROW
+                } else if ctrl.hover != QoHit::None {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
                 if let Ok(c) = LoadCursorW(None, cur) {
                     SetCursor(Some(c));
                 }
@@ -1741,9 +1780,19 @@ unsafe extern "system" fn qo_wnd_proc(
                 let _ = TrackMouseEvent(&mut tme);
                 ctrl.tracking_mouse = true;
             }
-            let (x, y) = ctrl.dip(lparam);
-            let next = ctrl.hit_test(x, y);
-            if ctrl.hover != next {
+            let (raw_x, raw_y) = ctrl.dip(lparam);
+            let (consumed, chrome_changed) =
+                ctrl.chrome.handle_mouse_move(hwnd, raw_x, raw_y, QO_WIDTH);
+            if consumed || raw_y < chrome::TITLEBAR_HEIGHT {
+                let inner_changed = ctrl.hover != QoHit::None;
+                ctrl.hover = QoHit::None;
+                if chrome_changed || inner_changed {
+                    ctrl.repaint();
+                }
+                return LRESULT(0);
+            }
+            let next = ctrl.hit_test(raw_x, raw_y - chrome::TITLEBAR_HEIGHT);
+            if chrome_changed || ctrl.hover != next {
                 ctrl.hover = next;
                 ctrl.repaint();
             }
@@ -1752,29 +1801,57 @@ unsafe extern "system" fn qo_wnd_proc(
         WM_MOUSELEAVE => {
             let mut ctrl = cell.borrow_mut();
             ctrl.tracking_mouse = false;
+            let mut repaint = ctrl.chrome.handle_mouse_leave();
             if ctrl.hover != QoHit::None {
                 ctrl.hover = QoHit::None;
+                repaint = true;
+            }
+            if repaint {
                 ctrl.repaint();
             }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let mut ctrl = cell.borrow_mut();
-            let (x, y) = ctrl.dip(lparam);
-            ctrl.active = ctrl.hit_test(x, y);
+            let (raw_x, raw_y) = ctrl.dip(lparam);
+            if ctrl.chrome.handle_lbutton_down(hwnd, raw_x, raw_y, QO_WIDTH)
+                || raw_y < chrome::TITLEBAR_HEIGHT
+            {
+                return LRESULT(0);
+            }
+            ctrl.active = ctrl.hit_test(raw_x, raw_y - chrome::TITLEBAR_HEIGHT);
             SetCapture(hwnd);
             ctrl.repaint();
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            let chrome_action = {
+                let mut ctrl = cell.borrow_mut();
+                let (raw_x, raw_y) = ctrl.dip(lparam);
+                let (consumed, action) =
+                    ctrl.chrome.handle_lbutton_up(hwnd, raw_x, raw_y, QO_WIDTH);
+                if consumed {
+                    Some(action)
+                } else {
+                    None
+                }
+            };
+            if let Some(action) = chrome_action {
+                if let Some(hit) = action {
+                    chrome::execute_action(hwnd, hit);
+                }
+                return LRESULT(0);
+            }
             let _ = ReleaseCapture();
             let action = {
                 let mut ctrl = cell.borrow_mut();
                 let active = ctrl.active;
                 ctrl.active = QoHit::None;
                 if active != QoHit::None {
-                    let (x, y) = ctrl.dip(lparam);
-                    if ctrl.hit_test(x, y) == active {
+                    let (raw_x, raw_y) = ctrl.dip(lparam);
+                    if raw_y >= chrome::TITLEBAR_HEIGHT
+                        && ctrl.hit_test(raw_x, raw_y - chrome::TITLEBAR_HEIGHT) == active
+                    {
                         ctrl.handle_click(active)
                     } else {
                         ctrl.repaint();
@@ -1976,7 +2053,7 @@ unsafe fn open_pw_edit_control(hwnd: HWND) {
         edit,
         None,
         ((input_r.left + 8.0) * s).round() as i32,
-        ((input_r.top + 6.0) * s).round() as i32,
+        ((input_r.top + chrome::TITLEBAR_HEIGHT + 6.0) * s).round() as i32,
         ((input_r.right - input_r.left - 16.0) * s).round() as i32,
         ((input_r.bottom - input_r.top - 12.0) * s).round() as i32,
         SWP_NOZORDER,
