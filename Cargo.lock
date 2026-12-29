@@ -23,6 +23,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "archive-helper-chrome"
+version = "0.0.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "windows-numerics",
+]
+
+[[package]]
 name = "archive-helper-core"
 version = "0.1.0"
 dependencies = [
@@ -54,6 +63,7 @@ dependencies = [
 name = "archive-helper-gui"
 version = "0.0.0"
 dependencies = [
+ "archive-helper-chrome",
  "archive-helper-core",
  "reqwest",
  "rfd",
@@ -72,6 +82,7 @@ dependencies = [
 name = "archive-helper-installer"
 version = "0.0.0"
 dependencies = [
+ "archive-helper-chrome",
  "flate2",
  "rfd",
  "sha2 0.10.9",

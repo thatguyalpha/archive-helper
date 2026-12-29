@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use archive_helper_chrome as chrome;
 mod batch;
-mod chrome;
 mod cli;
 mod default_apps_win;
 mod drop_target;
@@ -23,20 +23,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use archive_helper_core::progress::CancellationToken;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
     SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_DONTCARE, HBRUSH, HDC, HFONT, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
-    GetMonitorInfoW, MONITORINFO, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    DEFAULT_PITCH, FF_DONTCARE, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
@@ -49,15 +47,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, KillTimer,
     LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA,
-    HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-    LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST,
-    WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOPMOST,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    ShowWindow, TranslateMessage, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_TABSTOP,
 };
 use windows_core::{w, HSTRING, PCWSTR};
 
@@ -2184,56 +2181,22 @@ fn main() {
         };
         RegisterClassExW(&wc);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let ex_style = if settings.always_on_top {
-            WS_EX_APPWINDOW | WS_EX_TOPMOST
-        } else {
-            WS_EX_APPWINDOW
-        };
-        let sys_dpi = GetDpiForSystem();
-        let scale = if sys_dpi > 0 { sys_dpi as f32 / 96.0 } else { 1.0 };
-
-        let win_w = (WINDOW_WIDTH * scale).round() as i32;
-        let win_h = ((WINDOW_HEIGHT + chrome::TITLEBAR_HEIGHT) * scale).round() as i32;
-
-        let mut x = CW_USEDEFAULT;
-        let mut y = CW_USEDEFAULT;
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            let work = mi.rcWork;
-            x = work.left + ((work.right - work.left) - win_w) / 2;
-            y = work.top + ((work.bottom - work.top) - win_h) / 2;
-        }
-
-        let hwnd = CreateWindowExW(
-            ex_style,
+        let chrome::ChromeWindow {
+            hwnd,
+            rounded_corners,
+        } = chrome::create_chrome_window(chrome::ChromeWindowSpec {
             class_name,
-            w!("Archive Helper"),
-            style,
-            x,
-            y,
-            win_w,
-            win_h,
-            None,
-            None,
-            Some(hinstance.into()),
-            None,
-        )
+            title: w!("Archive Helper"),
+            hinstance: hinstance.into(),
+            always_on_top: settings.always_on_top,
+            client_width: WINDOW_WIDTH,
+            client_height: WINDOW_HEIGHT,
+            center_on_cursor: false,
+        })
         .expect("Failed to create window");
 
-        let rounded_corners = chrome::apply_window_frame(hwnd);
-
         let (icon_small, icon_big) = load_ico_pair(ICON_ICO);
-        if let Some(ic) = icon_small {
-            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ic.0 as isize)));
-        }
-        if let Some(ic) = icon_big {
-            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
-        }
+        chrome::apply_icons(hwnd, icon_small, icon_big);
 
         let renderer = Renderer::new(hwnd).expect("Failed to initialize Direct2D");
         let start_always_on_top = settings.always_on_top;
@@ -2316,7 +2279,7 @@ fn main() {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, GWL_EXSTYLE, GWL_STYLE, WS_EX_TOPMOST, WS_VISIBLE,
+        GetWindowLongW, GWL_EXSTYLE, GWL_STYLE, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_VISIBLE,
     };
 
     fn has_visible_style(hwnd: HWND) -> bool {
@@ -2345,7 +2308,7 @@ mod tests {
             };
             RegisterClassExW(&wc);
 
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let style = chrome::WINDOW_STYLE;
             let ex_style = if always_on_top {
                 WS_EX_APPWINDOW | WS_EX_TOPMOST
             } else {

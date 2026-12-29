@@ -8,6 +8,7 @@ name = "ArchiveHelper"
 path = "src/main.rs"
 
 [dependencies]
+archive-helper-chrome = { path = "../archive-helper-chrome" }
 archive-helper-core = { path = "../archive-helper-core" }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 semver = "1.0"

@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
@@ -15,18 +15,23 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, PostMessageW, SetWindowPos, ShowWindow, HTCAPTION, HTCLIENT, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, WM_CLOSE,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT,
+    CreateWindowExW, GetCursorPos, PostMessageW, SendMessageW, SetWindowPos, ShowWindow, HICON,
+    HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, WINDOW_STYLE as WIN_WINDOW_STYLE, WM_CLOSE,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOPMOST,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
-use windows_core::w;
+use windows_core::{w, PCWSTR};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub const TITLEBAR_HEIGHT: f32 = 34.0;
@@ -34,12 +39,110 @@ pub const CAPTION_BTN_WIDTH: f32 = 46.0;
 pub const BG_COLOR: u32 = 0x161616;
 pub const BORDER_COLOR: u32 = 0x2E2E2E;
 
+/// Shared window style for all custom-chrome top-level windows.
+/// Uses `WS_POPUP` instead of `WS_OVERLAPPED | WS_CAPTION` so Windows 11 never invokes
+/// its legacy Aero Basic non-client frame painter during focus changes or drag loops.
+pub const WINDOW_STYLE: WIN_WINDOW_STYLE =
+    WIN_WINDOW_STYLE(WS_POPUP.0 | WS_MINIMIZEBOX.0 | WS_SYSMENU.0);
+
 const TITLE_COLOR_ACTIVE: u32 = 0xD8D8D8;
 const TITLE_COLOR_INACTIVE: u32 = 0x8A8A8A;
 const GLYPH_COLOR_ACTIVE: u32 = 0xCFCFCF;
 const GLYPH_COLOR_INACTIVE: u32 = 0x7A7A7A;
 const CLOSE_HOVER_BG: u32 = 0xC42B1C;
 const CLOSE_PRESS_BG: u32 = 0xA32417;
+
+pub struct ChromeWindowSpec {
+    pub class_name: PCWSTR,
+    pub title: PCWSTR,
+    pub hinstance: HINSTANCE,
+    pub always_on_top: bool,
+    pub client_width: f32,
+    pub client_height: f32,
+    pub center_on_cursor: bool,
+}
+
+pub struct ChromeWindow {
+    pub hwnd: HWND,
+    pub rounded_corners: bool,
+}
+
+/// Creates a top-level custom-chrome window using the shared style, monitor centering,
+/// and DWM frame configuration.
+pub unsafe fn create_chrome_window(spec: ChromeWindowSpec) -> windows_core::Result<ChromeWindow> {
+    let sys_dpi = GetDpiForSystem();
+    let scale = if sys_dpi > 0 {
+        sys_dpi as f32 / 96.0
+    } else {
+        1.0
+    };
+    let win_w = (spec.client_width * scale).round() as i32;
+    let win_h = ((spec.client_height + TITLEBAR_HEIGHT) * scale).round() as i32;
+    let ex_style = if spec.always_on_top {
+        WS_EX_APPWINDOW | WS_EX_TOPMOST
+    } else {
+        WS_EX_APPWINDOW
+    };
+
+    let mut anchor = POINT { x: 0, y: 0 };
+    if spec.center_on_cursor {
+        let _ = GetCursorPos(&mut anchor);
+    }
+    let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTOPRIMARY);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (x, y) = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+        (
+            mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - win_w) / 2,
+            mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - win_h) / 2,
+        )
+    } else {
+        // WS_POPUP treats CW_USEDEFAULT as a literal coordinate, so fall back to (0, 0).
+        (0, 0)
+    };
+
+    let hwnd = CreateWindowExW(
+        ex_style,
+        spec.class_name,
+        spec.title,
+        WINDOW_STYLE,
+        x,
+        y,
+        win_w,
+        win_h,
+        None,
+        None,
+        Some(spec.hinstance),
+        None,
+    )?;
+
+    let rounded_corners = apply_window_frame(hwnd);
+    Ok(ChromeWindow {
+        hwnd,
+        rounded_corners,
+    })
+}
+
+pub unsafe fn apply_icons(hwnd: HWND, icon_small: Option<HICON>, icon_big: Option<HICON>) {
+    if let Some(ic) = icon_small {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(ic.0 as isize)),
+        );
+    }
+    if let Some(ic) = icon_big {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(ic.0 as isize)),
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromeHit {
@@ -187,17 +290,20 @@ pub fn execute_action(hwnd: HWND, hit: ChromeHit) {
     }
 }
 
-/// Handles non-client messages that can arrive before `GWLP_USERDATA` is attached.
+/// Handles non-client frame messages (including those arriving before `GWLP_USERDATA` is attached).
 pub unsafe fn handle_pre_init_nc_message(
-    hwnd: HWND,
+    _hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     _lparam: LPARAM,
 ) -> Option<LRESULT> {
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
     match msg {
         WM_NCCALCSIZE if wparam.0 != 0 => Some(LRESULT(0)),
         WM_NCPAINT => Some(LRESULT(0)),
-        WM_NCACTIVATE => Some(DefWindowProcW(hwnd, msg, wparam, LPARAM(-1))),
+        WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => Some(LRESULT(0)),
+        WM_NCACTIVATE => Some(LRESULT(1)),
         _ => None,
     }
 }
