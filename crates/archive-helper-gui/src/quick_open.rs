@@ -9,7 +9,7 @@ use archive_helper_core::{
     detect_archive_format, inspect_archive, recommended_batch_concurrency_for_op, ArchiveError,
     BatchCoordinator, BatchTask, BatchTaskResult, UnzipOptions,
 };
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -31,14 +31,13 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
-    InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, HBRUSH, HDC, HFONT,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
+    SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_A, VK_CONTROL, VK_D, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
@@ -46,15 +45,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HICON, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_HAND, MSG, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCHITTEST, WM_NCMOUSEMOVE,
-    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WINDOW_STYLE, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, ES_AUTOHSCROLL,
+    ES_PASSWORD, GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, MSG, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE,
+    WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER,
+    WINDOW_STYLE, WNDCLASSEXW, WS_CHILD, WS_TABSTOP,
 };
 use windows_core::{w, BOOL, HSTRING, PCWSTR};
 use windows_numerics::Matrix3x2;
@@ -253,48 +251,20 @@ pub fn run_quick_open_window(paths: Vec<PathBuf>) {
         };
         RegisterClassExW(&wc);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let ex_style = WS_EX_APPWINDOW;
-        let sys_dpi = GetDpiForSystem();
-        let scale = if sys_dpi > 0 { sys_dpi as f32 / 96.0 } else { 1.0 };
-
-        let win_w = (QO_WIDTH * scale).round() as i32;
-        let win_h = ((QO_HEIGHT + chrome::TITLEBAR_HEIGHT) * scale).round() as i32;
-
         // Open on the monitor containing the user's cursor for snappy double-click feel.
-        let mut cursor = POINT { x: 0, y: 0 };
-        let _ = GetCursorPos(&mut cursor);
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (x, y) = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            (
-                mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - win_w) / 2,
-                mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - win_h) / 2,
-            )
-        } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT)
-        };
-
-        let hwnd = CreateWindowExW(
-            ex_style,
+        let chrome::ChromeWindow {
+            hwnd,
+            rounded_corners,
+        } = chrome::create_chrome_window(chrome::ChromeWindowSpec {
             class_name,
-            w!("Archive Helper"),
-            style,
-            x,
-            y,
-            win_w,
-            win_h,
-            None,
-            None,
-            Some(hinstance.into()),
-            None,
-        )
+            title: w!("Archive Helper"),
+            hinstance: hinstance.into(),
+            always_on_top: false,
+            client_width: QO_WIDTH,
+            client_height: QO_HEIGHT,
+            center_on_cursor: true,
+        })
         .expect("Failed to create Quick-Open window");
-
-        let rounded_corners = chrome::apply_window_frame(hwnd);
         let no_trans: i32 = 1;
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
@@ -304,12 +274,7 @@ pub fn run_quick_open_window(paths: Vec<PathBuf>) {
         );
 
         let (icon_small, icon_big) = crate::load_ico_pair(ICON_ICO);
-        if let Some(ic) = icon_small {
-            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ic.0 as isize)));
-        }
-        if let Some(ic) = icon_big {
-            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
-        }
+        chrome::apply_icons(hwnd, icon_small, icon_big);
 
         let ctrl = QuickOpenController::new(hwnd, paths, bg_brush, edit_bg_brush, icon_small, icon_big, rounded_corners)
             .expect("Failed to initialize Quick-Open UI");

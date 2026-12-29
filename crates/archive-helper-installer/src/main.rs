@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use archive_helper_chrome as chrome;
 mod actions;
-mod chrome;
 mod payload;
 mod render;
 mod svg_path;
@@ -11,31 +11,29 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, UpdateWindow, HBRUSH, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, UpdateWindow, HBRUSH,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, GetMessageW, GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, LR_DEFAULTCOLOR, MSG, PM_REMOVE, SW_SHOW, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCACTIVATE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETICON,
-    WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    CreateIconFromResourceEx, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
+    GetMessageW, GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetWindowLongPtrW, ShowWindow, TranslateMessage, GWLP_USERDATA,
+    HICON, IDC_ARROW, IDC_HAND, LR_DEFAULTCOLOR, MSG, PM_REMOVE, SW_SHOW, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_QUIT, WM_SETCURSOR,
+    WM_SIZE, WNDCLASSEXW,
 };
 use windows_core::w;
 
@@ -890,25 +888,6 @@ fn run_gui(current_exe: PathBuf, uninstall: bool) {
         };
         RegisterClassExW(&wc);
 
-        let sys_dpi = GetDpiForSystem();
-        let scale = if sys_dpi > 0 { sys_dpi as f32 / 96.0 } else { 1.0 };
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let ex_style = WS_EX_APPWINDOW;
-        let win_w = (WIN_WIDTH * scale).round() as i32;
-        let win_h = ((WIN_HEIGHT + chrome::TITLEBAR_HEIGHT) * scale).round() as i32;
-
-        let mut x = CW_USEDEFAULT;
-        let mut y = CW_USEDEFAULT;
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - win_w) / 2;
-            y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - win_h) / 2;
-        }
-
         let title = if uninstall {
             w!("Archive Helper Uninstall")
         } else {
@@ -916,41 +895,22 @@ fn run_gui(current_exe: PathBuf, uninstall: bool) {
         };
 
         let bg_brush = CreateSolidBrush(COLORREF(0x00161616));
-        let hwnd = CreateWindowExW(
-            ex_style,
+        let chrome::ChromeWindow {
+            hwnd,
+            rounded_corners,
+        } = chrome::create_chrome_window(chrome::ChromeWindowSpec {
             class_name,
             title,
-            style,
-            x,
-            y,
-            win_w,
-            win_h,
-            None,
-            None,
-            Some(hinstance.into()),
-            None,
-        )
+            hinstance: hinstance.into(),
+            always_on_top: false,
+            client_width: WIN_WIDTH,
+            client_height: WIN_HEIGHT,
+            center_on_cursor: false,
+        })
         .expect("Failed to create installer window");
 
-        let rounded_corners = chrome::apply_window_frame(hwnd);
-
         let (icon_small, icon_big) = load_ico_pair(ICON_ICO);
-        if let Some(ic) = icon_small {
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_SMALL as usize)),
-                Some(LPARAM(ic.0 as isize)),
-            );
-        }
-        if let Some(ic) = icon_big {
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_BIG as usize)),
-                Some(LPARAM(ic.0 as isize)),
-            );
-        }
+        chrome::apply_icons(hwnd, icon_small, icon_big);
 
         let renderer = Renderer::new(hwnd).expect("Failed to initialize Direct2D");
         let (event_tx, event_rx) = mpsc::channel();

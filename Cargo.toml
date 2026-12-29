@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/archive-helper-chrome",
     "crates/archive-helper-core",
     "crates/archive-helper-gui",
     "crates/archive-helper-installer",
